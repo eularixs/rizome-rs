@@ -1,7 +1,7 @@
 name: Image
 
 # Builds the rizome CLI image only for a version tag (vX.Y.Z), so deploys pull it instead of compiling:
-#   ghcr.io/dimsmaul/rizome:X.Y.Z and :latest
+#   ghcr.io/eularixs/rizome:X.Y.Z and :latest
 on:
   push:
     tags: ["v*"]
@@ -36,7 +36,7 @@ jobs:
           push: true
           platforms: linux/amd64
           tags: |
-            ghcr.io/dimsmaul/rizome:${{ steps.v.outputs.version }}
-            ghcr.io/dimsmaul/rizome:latest
+            ghcr.io/eularixs/rizome:${{ steps.v.outputs.version }}
+            ghcr.io/eularixs/rizome:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
