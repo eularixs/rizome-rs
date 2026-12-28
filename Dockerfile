@@ -3,7 +3,9 @@
 FROM rust:1.93-slim-trixie AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked && cp target/release/rizome /rizome
+# The Postgres driver: sqlx or tokio-postgres.
+ARG DRIVER=sqlx
+RUN cargo build --release --locked --no-default-features --features "$DRIVER" && cp target/release/rizome /rizome
 
 FROM debian:trixie-slim
 RUN apt-get update \
