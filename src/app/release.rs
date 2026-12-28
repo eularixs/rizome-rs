@@ -227,7 +227,7 @@ impl Project {
     }
 
     /// Builds the schema (pruned to keep) on scratch and runs plpgsql_check.
-    pub(super) async fn function_issues(&self, l: &Loaded, keep: Option<&dyn Fn(&str) -> bool>) -> Result<Vec<FunctionIssue>, Errors> {
+    pub(super) async fn function_issues(&self, l: &Loaded, keep: Option<&(dyn Fn(&str) -> bool + Sync)>) -> Result<Vec<FunctionIssue>, Errors> {
         let db = self.build(self.cfg.major(), &l.schema, keep).await?;
         let res = async {
             if !postgres::ensure_plpgsql_check(&db.db).await {

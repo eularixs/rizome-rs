@@ -313,7 +313,7 @@ impl Project {
         };
         let clone = self.clone_target(major, &live, &keep_live).await?;
         let keep = d.keep_fn();
-        let want = match self.build(major, &d.loaded.schema, keep.as_ref().map(|k| k as &dyn Fn(&str) -> bool)).await {
+        let want = match self.build(major, &d.loaded.schema, keep.as_ref().map(|k| k as &(dyn Fn(&str) -> bool + Sync))).await {
             Ok(db) => db,
             Err(e) => {
                 clone.drop_db().await;
@@ -356,7 +356,7 @@ impl Project {
     }
 
     /// Copies the target's managed objects onto a scratch database.
-    async fn clone_target(&self, major: i32, live: &Catalog, keep: &dyn Fn(&str) -> bool) -> Result<TempDB, Errors> {
+    async fn clone_target(&self, major: i32, live: &Catalog, keep: &(dyn Fn(&str) -> bool + Sync)) -> Result<TempDB, Errors> {
         let order = live.graph.order().map_err(|e| fail(CODE_CLONE_FAILED, e.to_string(), ""))?;
         let mut sch = Schema::default();
         for st in live.render(&order, Some(keep), None) {

@@ -1,7 +1,7 @@
 //! Build: run state files on an empty database.
 
+use crate::db::{self, PgPool};
 use crate::model::{Error, Errors, Kind, Schema, Statement};
-use sqlx::PgPool;
 use std::collections::BTreeSet;
 
 fn kind_order(k: Kind) -> i32 {
@@ -30,17 +30,17 @@ pub async fn build(db: &PgPool, s: &Schema) -> Errors {
         Ok(c) => c,
         Err(e) => return vec![Error { code: CODE_SCRATCH.into(), msg: e.to_string(), fix: "check that the scratch database is running".into(), ..Default::default() }],
     };
-    if let Err(e) = sqlx::raw_sql("SET check_function_bodies = off").execute(&mut *conn).await {
+    if let Err(e) = db::raw_sql("SET check_function_bodies = off").execute(&mut *conn).await {
         return vec![Error::msg(CODE_SCRATCH, e.to_string())];
     }
     let mut pending: Vec<&Statement> = s.statements.iter().collect();
     pending.sort_by_key(|st| kind_order(st.nodes[0].kind)); // stable
-    let mut failures: Vec<Option<sqlx::Error>> = (0..s.statements.len()).map(|_| None).collect();
+    let mut failures: Vec<Option<db::Error>> = (0..s.statements.len()).map(|_| None).collect();
     let index = |st: &Statement| s.statements.iter().position(|x| std::ptr::eq(x, st)).unwrap();
     while !pending.is_empty() {
         let mut next = Vec::new();
         for st in &pending {
-            match sqlx::raw_sql(&st.sql).execute(&mut *conn).await {
+            match db::raw_sql(&st.sql).execute(&mut *conn).await {
                 Err(e) => {
                     failures[index(st)] = Some(e);
                     next.push(*st);
@@ -62,12 +62,12 @@ pub async fn build(db: &PgPool, s: &Schema) -> Errors {
     let roles: BTreeSet<&String> = s.grants.iter().flat_map(|g| g.grant.as_ref().unwrap().roles.iter()).collect();
     for r in roles {
         let q = format!("DO $r$ BEGIN CREATE ROLE {} NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $r$", quote_ident(r));
-        if let Err(e) = sqlx::raw_sql(&q).execute(&mut *conn).await {
+        if let Err(e) = db::raw_sql(&q).execute(&mut *conn).await {
             return vec![Error::msg(CODE_SCRATCH, format!("create role {r} on scratch: {e}"))];
         }
     }
     for g in &s.grants {
-        if let Err(e) = sqlx::raw_sql(&g.sql).execute(&mut *conn).await {
+        if let Err(e) = db::raw_sql(&g.sql).execute(&mut *conn).await {
             let mut e = statement_error(g, &e);
             e.node = g.grant.as_ref().unwrap().targets[0].clone();
             errs.push(e);
@@ -76,15 +76,9 @@ pub async fn build(db: &PgPool, s: &Schema) -> Errors {
     errs
 }
 
-/// The Postgres error code and message of a database error, if it is one.
-pub fn pg_error(err: &sqlx::Error) -> Option<(String, String)> {
-    match err {
-        sqlx::Error::Database(d) => Some((d.code().map(|c| c.into_owned()).unwrap_or_default(), d.message().to_string())),
-        _ => None,
-    }
-}
+pub use crate::db::pg_error;
 
-pub fn statement_error(st: &Statement, err: &sqlx::Error) -> Error {
+pub fn statement_error(st: &Statement, err: &db::Error) -> Error {
     let node = st.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
     let mut e = Error::new(CODE_BUILD_FAILED, &node, st.pos.clone(), err.to_string(),
         format!("fix {} so Postgres accepts it, then rizome check", st.pos));

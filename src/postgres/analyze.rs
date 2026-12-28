@@ -2,10 +2,10 @@
 //! and declared edges, and compute hashes. Also the plpgsql_check helpers.
 
 use super::{build, read_catalog, Catalog, Function, ObjKey, Res, TempDB, CODE_SCRATCH, TOOLS_SCHEMA};
+use crate::db::{self, PgPool, Row};
 use crate::graph::{self, Graph, Hashes};
 use crate::model::{Error, Errors, Schema};
 use regex::Regex;
-use sqlx::{PgPool, Row};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -87,7 +87,7 @@ fn covers(g: &Graph, uses: &[String], d: &str) -> bool {
 /// Installs plpgsql_check into the rizome_tools schema of a scratch database.
 /// False when the server does not have it.
 pub async fn ensure_plpgsql_check(db: &PgPool) -> bool {
-    sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS {TOOLS_SCHEMA}; CREATE EXTENSION IF NOT EXISTS plpgsql_check SCHEMA {TOOLS_SCHEMA}"))
+    db::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS {TOOLS_SCHEMA}; CREATE EXTENSION IF NOT EXISTS plpgsql_check SCHEMA {TOOLS_SCHEMA}"))
         .execute(db).await.is_ok()
 }
 
@@ -127,7 +127,7 @@ impl Catalog {
             if f.result == "trigger" && rel == 0 {
                 continue; // a trigger function no trigger uses cannot be analysed
             }
-            let rows = sqlx::query(&format!("SELECT type, oid::bigint FROM {TOOLS_SCHEMA}.plpgsql_show_dependency_tb($1::oid::regprocedure, $2::oid::regclass)"))
+            let rows = db::query(&format!("SELECT type, oid::bigint FROM {TOOLS_SCHEMA}.plpgsql_show_dependency_tb($1::oid::regprocedure, $2::oid::regclass)"))
                 .bind(f.oid).bind(rel).fetch_all(db).await.map_err(|e| format!("plpgsql_check {}: {e}", f.id))?;
             for r in rows {
                 let (typ, oid): (String, i64) = (r.try_get(0)?, r.try_get(1)?);
@@ -157,7 +157,7 @@ impl Catalog {
             if f.result == "trigger" && rel == 0 {
                 continue;
             }
-            let rows = sqlx::query(&format!("SELECT coalesce(level, ''), coalesce(message, ''), coalesce(sqlstate, ''), coalesce(lineno, 0)::int
+            let rows = db::query(&format!("SELECT coalesce(level, ''), coalesce(message, ''), coalesce(sqlstate, ''), coalesce(lineno, 0)::int
                 FROM {TOOLS_SCHEMA}.plpgsql_check_function_tb($1::oid::regprocedure, $2::oid::regclass)"))
                 .bind(f.oid).bind(rel).fetch_all(db).await.map_err(|e| format!("plpgsql_check {}: {e}", f.id))?;
             for r in rows {

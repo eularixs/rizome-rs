@@ -59,7 +59,7 @@ pub fn diagram(base: &Tree, cur: &Tree, nodes: &[NodeChange]) -> String {
 }
 
 /// Draws a whole tree; nodes outside keep are drawn dashed.
-pub fn graph_diagram(t: &Tree, keep: Option<&dyn Fn(&str) -> bool>) -> String {
+pub fn graph_diagram(t: &Tree, keep: Option<&(dyn Fn(&str) -> bool + Sync)>) -> String {
     let mut b = String::from("flowchart LR\n");
     let mut features = std::collections::BTreeSet::new();
     for id in &t.order {

@@ -13,7 +13,7 @@ mod graph;
 mod schema;
 mod sql_generator;
 
-use sqlx::PgPool;
+use crate::db::{self, PgPool};
 use std::fmt;
 
 pub use schema::escape_identifier;
@@ -41,8 +41,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-impl From<sqlx::Error> for Error {
-    fn from(e: sqlx::Error) -> Error {
+impl From<db::Error> for Error {
+    fn from(e: db::Error) -> Error {
         err(e)
     }
 }

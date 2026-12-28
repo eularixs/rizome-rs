@@ -5,11 +5,17 @@ edition = "2021"
 rust-version = "1.93"
 description = "PostgreSQL schema migration engine that versions each schema object on its own (Rust port)"
 
+[features]
+default = ["sqlx"]
+# The Postgres driver: pick one (see src/db/mod.rs).
+sqlx = ["dep:sqlx"]
+tokio-postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots", "dep:futures-util"]
+
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 ed25519-dalek = "2"
-gix = { version = "0.90.0", default-features = false, features = ["revision", "sha1"] }
+gix = { version = "0.90.0", default-features = false, features = ["parallel", "revision", "sha1"] }
 hcl-rs = "0.20.1"
 hex = "0.4"
 rand = "0.8"
@@ -17,6 +23,12 @@ regex = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha2 = "0.10"
-sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "macros", "tls-rustls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time"] }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "macros", "tls-rustls"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time"] }
 url = "2"
+# tokio-postgres driver
+futures-util = { version = "0.3", default-features = false, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tokio-postgres = { version = "0.7.19", optional = true }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"], optional = true }
+webpki-roots = { version = "1", optional = true }

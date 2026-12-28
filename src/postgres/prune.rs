@@ -1,12 +1,12 @@
 //! Prune (port of adapters/postgres/prune.go).
 
 use super::{qname, quote_ident, read_catalog, Declared, Res};
-use sqlx::PgPool;
+use crate::db::{self, PgPool};
 use std::collections::BTreeSet;
 
 /// Drops every node keep rejects, dependents first, leaving the subset a
 /// profile selects. Folded constraints go with their column.
-pub async fn prune(db: &PgPool, declared: Declared<'_>, keep: &dyn Fn(&str) -> bool) -> Res<()> {
+pub async fn prune(db: &PgPool, declared: Declared<'_>, keep: &(dyn Fn(&str) -> bool + Sync)) -> Res<()> {
     let cat = read_catalog(db, declared).await?;
     let order = cat.graph.order()?;
     let mut dropped = BTreeSet::new();
@@ -29,7 +29,7 @@ pub async fn prune(db: &PgPool, declared: Declared<'_>, keep: &dyn Fn(&str) -> b
             let what = if id.starts_with("column:") { "COLUMN" } else { "CONSTRAINT" };
             stmt = format!("ALTER TABLE {} DROP {what} {}", qname(&t.schema, &t.name), quote_ident(&sub));
         }
-        sqlx::raw_sql(&stmt).execute(db).await.map_err(|e| format!("prune {id}: {e}"))?;
+        db::raw_sql(&stmt).execute(db).await.map_err(|e| format!("prune {id}: {e}"))?;
         dropped.insert(id.clone());
     }
     Ok(())

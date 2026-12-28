@@ -3,11 +3,10 @@
 //! source files and live catalogs hash the same (GR-5).
 
 use super::{Res, STATE_SCHEMA, TOOLS_SCHEMA};
+use crate::db::{self, PgConnection, PgPool, PgRow, Row};
 use crate::gojson::J;
 use crate::graph::{self, Graph};
 use crate::model::{self, Kind};
-use sqlx::postgres::PgRow;
-use sqlx::{PgConnection, PgPool, Row};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, Default)]
@@ -147,30 +146,31 @@ fn not_ext_member(class: &str, oid: &str) -> String {
 
 /// Tells read_catalog which constraints are their own nodes. None means "no
 /// source": fold single-column constraints with Postgres's default name.
-pub type Declared<'a> = Option<&'a dyn Fn(&str) -> bool>;
+/// Sync, so futures holding it are Send (tokio::spawn).
+pub type Declared<'a> = Option<&'a (dyn Fn(&str) -> bool + Sync)>;
 
 /// Reads every user object from db.
 pub async fn read_catalog(db: &PgPool, declared: Declared<'_>) -> Res<Catalog> {
     let mut conn = db.acquire().await?;
     // Unqualified names in pg_get_* output depend on search_path; pin it.
-    sqlx::raw_sql("SET search_path = public").execute(&mut *conn).await?;
+    db::raw_sql("SET search_path = public").execute(&mut *conn).await?;
     read(&mut conn, declared).await
 }
 
 /// Reads the catalog inside a transaction (sees its changes).
 pub async fn read_catalog_tx(tx: &mut PgConnection, declared: Declared<'_>) -> Res<Catalog> {
-    sqlx::raw_sql("SET LOCAL search_path = public").execute(&mut *tx).await?;
+    db::raw_sql("SET LOCAL search_path = public").execute(&mut *tx).await?;
     read(tx, declared).await
 }
 
 async fn rows(conn: &mut PgConnection, q: &str) -> Res<Vec<PgRow>> {
-    sqlx::query(q).fetch_all(&mut *conn).await.map_err(|e| format!("read catalog: {e}").into())
+    db::query(q).fetch_all(&mut *conn).await.map_err(|e| format!("read catalog: {e}").into())
 }
 
 async fn read(conn: &mut PgConnection, declared: Declared<'_>) -> Res<Catalog> {
     let us = user_schemas();
     let mut c = Catalog::default();
-    let v: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int").fetch_one(&mut *conn).await?;
+    let v: i32 = db::query_scalar("SELECT current_setting('server_version_num')::int").fetch_one(&mut *conn).await?;
     c.major = v / 10000;
 
     // Schemas (public always exists and is not a node).

@@ -2,6 +2,7 @@
 //! adapters/postgres/plan.go), on top of the pg-schema-diff port in crate::planner.
 
 use super::{qname, quote_ident, read_catalog, sorted_keys, Catalog, Declared, TempDB, DEFAULT_SCHEMA};
+use crate::db;
 use crate::model::{Error, Errors, Kind};
 use crate::planner;
 use regex::Regex;
@@ -127,7 +128,7 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
             continue;
         }
         let stmt = from_cat.drop_sql(id);
-        if let Err(e) = sqlx::raw_sql(&stmt).execute(&from.db).await {
+        if let Err(e) = db::raw_sql(&stmt).execute(&from.db).await {
             return Err(fail(format!("drop dependent {id}: {e}")));
         }
         p.steps[0].statements.push(stmt);
@@ -227,7 +228,7 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
     }
     if !fix.is_empty() {
         for q in &fix {
-            if let Err(e) = sqlx::raw_sql(q).execute(&from.db).await {
+            if let Err(e) = db::raw_sql(q).execute(&from.db).await {
                 return Err(fail(format!("{q}: {e}")));
             }
         }
@@ -302,7 +303,7 @@ impl Plan {
         for (i, s) in self.steps.iter_mut().enumerate() {
             if s.online {
                 for st in &s.statements {
-                    if let Err(e) = sqlx::raw_sql(st).execute(&db.db).await {
+                    if let Err(e) = db::raw_sql(st).execute(&db.db).await {
                         return Err(format!("{}: {e}", first_line(st)));
                     }
                 }
@@ -315,7 +316,7 @@ impl Plan {
             while !pending.is_empty() {
                 let mut next = Vec::new();
                 for st in &pending {
-                    if let Err(e) = sqlx::raw_sql(st).execute(&db.db).await {
+                    if let Err(e) = db::raw_sql(st).execute(&db.db).await {
                         next.push(st.clone());
                         last_err = format!("{}: {e}", first_line(st));
                         continue;

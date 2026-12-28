@@ -10,7 +10,7 @@ pub type Res<T> = Result<T, String>;
 
 /// The Git repository holding a project.
 pub struct Repo {
-    r: gix::Repository,
+    r: gix::ThreadSafeRepository, // gix::Repository is not Sync; see local()
     pub root: PathBuf, // worktree root
     pub rel: String,   // project dir relative to root, slash-separated ("" = root)
 }
@@ -30,14 +30,20 @@ pub fn open(project_dir: &Path) -> Res<Option<Repo>> {
     let abs = std::fs::canonicalize(&abs).unwrap_or(abs);
     let rel = abs.strip_prefix(&root).map_err(|e| e.to_string())?
         .components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
-    Ok(Some(Repo { r, root, rel }))
+    Ok(Some(Repo { r: r.into_sync(), root, rel }))
 }
 
 impl Repo {
+    /// A handle for the current thread. Never hold one across an await.
+    fn local(&self) -> gix::Repository {
+        self.r.to_thread_local()
+    }
+
     /// Turns a ref (branch, remote branch, tag, sha) into a commit.
     pub fn resolve(&self, reference: &str) -> Res<Hash> {
+        let r = self.local();
         for cand in [reference.to_string(), format!("refs/remotes/origin/{reference}"), format!("refs/heads/{reference}")] {
-            if let Ok(id) = self.r.rev_parse_single(cand.as_bytes().as_bstr()) {
+            if let Ok(id) = r.rev_parse_single(cand.as_bytes().as_bstr()) {
                 if let Ok(obj) = id.object() {
                     if let Ok(c) = obj.peel_to_commit() {
                         return Ok(c.id);
@@ -50,16 +56,16 @@ impl Repo {
 
     /// Whether HEAD points at a commit.
     pub fn has_head(&self) -> bool {
-        self.r.head_id().is_ok()
+        self.local().head_id().is_ok()
     }
 
     pub fn head(&self) -> Res<Hash> {
-        self.r.head_id().map(|id| id.detach()).map_err(|e| e.to_string())
+        self.local().head_id().map(|id| id.detach()).map_err(|e| e.to_string())
     }
 
     /// The current branch name ("" when detached).
     pub fn branch(&self) -> String {
-        match self.r.head_name() {
+        match self.local().head_name() {
             Ok(Some(n)) if n.as_bstr().starts_with(b"refs/heads/") => n.shorten().to_string(),
             _ => String::new(),
         }
@@ -71,7 +77,8 @@ impl Repo {
         if b.is_empty() {
             return String::new();
         }
-        let cfg = self.r.config_snapshot();
+        let r = self.local();
+        let cfg = r.config_snapshot();
         let remote = cfg.string(format!("branch.{b}.remote").as_str()).map(|s| s.to_string()).unwrap_or_default();
         let merge = cfg.string(format!("branch.{b}.merge").as_str()).map(|s| s.to_string()).unwrap_or_default();
         if remote.is_empty() {
@@ -83,7 +90,9 @@ impl Repo {
 
     /// The best common ancestor of a and b.
     pub fn merge_base(&self, a: Hash, b: Hash) -> Res<Hash> {
-        match self.r.merge_base(a, b) {
+        let r = self.local();
+        let base = r.merge_base(a, b);
+        match base {
             Ok(Some(id)) => Ok(id.detach()),
             Ok(None) => Err(format!("no common ancestor between {} and {}", &a.to_string()[..7], &b.to_string()[..7])),
             Err(e) => Err(e.to_string()),
@@ -92,16 +101,17 @@ impl Repo {
 
     /// The project directory as it is at commit c.
     pub fn fs(&self, c: Hash) -> Res<MapFs> {
-        let commit = self.r.find_commit(c).map_err(|e| e.to_string())?;
+        let r = self.local();
+        let commit = r.find_commit(c).map_err(|e| e.to_string())?;
         let tree = commit.tree_id().map_err(|e| e.to_string())?.detach();
         let mut out = BTreeMap::new();
         let prefix = if self.rel.is_empty() { String::new() } else { format!("{}/", self.rel) };
-        self.walk(tree, "", &prefix, &mut out)?;
+        Self::walk(&r, tree, "", &prefix, &mut out)?;
         Ok(MapFs(out))
     }
 
-    fn walk(&self, tree: ObjectId, dir: &str, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) -> Res<()> {
-        let t = self.r.find_tree(tree).map_err(|e| e.to_string())?;
+    fn walk(r: &gix::Repository, tree: ObjectId, dir: &str, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) -> Res<()> {
+        let t = r.find_tree(tree).map_err(|e| e.to_string())?;
         for e in t.iter() {
             let e = e.map_err(|e| e.to_string())?;
             let name = format!("{dir}{}", e.filename());
@@ -110,10 +120,10 @@ impl Repo {
                 // only descend where the project lives
                 let d = format!("{name}/");
                 if prefix.starts_with(&d) || d.starts_with(prefix) {
-                    self.walk(e.object_id(), &d, prefix, out)?;
+                    Self::walk(r, e.object_id(), &d, prefix, out)?;
                 }
             } else if mode.is_blob() && name.starts_with(prefix) {
-                let blob = self.r.find_blob(e.object_id()).map_err(|e| e.to_string())?;
+                let blob = r.find_blob(e.object_id()).map_err(|e| e.to_string())?;
                 out.insert(name[prefix.len()..].to_string(), blob.data.clone());
             }
         }
@@ -122,7 +132,7 @@ impl Repo {
 
     /// The configured user.name (or "").
     pub fn user(&self) -> String {
-        self.r.config_snapshot().string("user.name").map(|s| s.to_string()).unwrap_or_default()
+        self.local().config_snapshot().string("user.name").map(|s| s.to_string()).unwrap_or_default()
     }
 }
 

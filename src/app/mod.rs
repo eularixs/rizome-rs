@@ -239,7 +239,7 @@ impl Project {
 
     /// Builds a schema on a scratch database of the given major, then prunes
     /// the nodes keep rejects (profiles). The caller drops the database.
-    pub async fn build(&self, major: i32, sch: &Schema, keep: Option<&dyn Fn(&str) -> bool>) -> Result<TempDB, Errors> {
+    pub async fn build(&self, major: i32, sch: &Schema, keep: Option<&(dyn Fn(&str) -> bool + Sync)>) -> Result<TempDB, Errors> {
         let s = self.scratch(major).await.map_err(scratch_err)?;
         let db = s.create().await.map_err(scratch_err)?;
         let errs = postgres::build(&db.db, sch).await;

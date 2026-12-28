@@ -2,9 +2,8 @@
 //! database on it, dropped afterwards.
 
 use super::Res;
+use crate::db::{self, connect, PgConnection, PgPool};
 use rand::RngCore;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{ConnectOptions, Connection, PgConnection, PgPool};
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -21,27 +20,31 @@ pub struct Scratch {
 
 /// Refuses URLs that point anywhere but this machine.
 pub fn local_url(raw: &str) -> Res<()> {
-    let u = url::Url::parse(raw).map_err(|e| format!("bad database URL: {e}"))?;
-    let host = u.host_str().unwrap_or("");
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    if host.is_empty() || host == "localhost" || host.starts_with('/') {
-        return Ok(());
-    }
-    if IpAddr::from_str(host).is_ok_and(|ip| ip.is_loopback()) {
-        return Ok(());
-    }
-    Err(format!("scratch server {host:?} is not local; rizome only creates scratch databases on localhost").into())
+    check_local(raw, |k| std::env::var(k).ok())
 }
 
-async fn connect(url: &str) -> Res<PgConnection> {
-    let opts = PgConnectOptions::from_str(url)?.disable_statement_logging();
-    Ok(opts.connect().await?)
+/// Every host the URL names must be local, whichever one the driver picks.
+/// Without any, the driver takes the environment's.
+fn check_local(raw: &str, env: impl Fn(&str) -> Option<String>) -> Res<()> {
+    let u = url::Url::parse(raw).map_err(|e| format!("bad database URL: {e}"))?;
+    let mut hosts: Vec<String> = u.host_str().filter(|h| !h.is_empty()).map(String::from).into_iter().collect();
+    hosts.extend(u.query_pairs().filter(|(k, _)| k == "host" || k == "hostaddr").map(|(_, v)| v.into_owned()));
+    if hosts.is_empty() {
+        hosts.extend(env("PGHOSTADDR").or_else(|| env("PGHOST")));
+    }
+    for host in &hosts {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let local = host.is_empty() || host == "localhost" || host.starts_with('/') || IpAddr::from_str(host).is_ok_and(|ip| ip.is_loopback());
+        if !local {
+            return Err(format!("scratch server {host:?} is not local; rizome only creates scratch databases on localhost").into());
+        }
+    }
+    Ok(())
 }
 
 /// A pool on url (at most 4 connections, like the Go version).
 pub async fn open_pool(url: &str) -> Res<PgPool> {
-    let opts = PgConnectOptions::from_str(url)?.disable_statement_logging();
-    Ok(PgPoolOptions::new().max_connections(4).connect_with(opts).await?)
+    Ok(db::open_pool(url).await?)
 }
 
 /// Uses an existing local server.
@@ -49,7 +52,7 @@ pub async fn open_scratch(admin_url: &str) -> Res<Scratch> {
     local_url(admin_url)?;
     let mut c = connect(admin_url).await?;
     let major = server_major(&mut c).await.map_err(|e| format!("scratch server: {e}"))?;
-    let _ = c.close().await;
+    db::close(c).await;
     Ok(Scratch { url: admin_url.to_string(), major })
 }
 
@@ -81,7 +84,7 @@ pub async fn start_scratch(image: &str, major: i32) -> Res<Scratch> {
     loop {
         match connect(&s.url).await {
             Ok(c) => {
-                let _ = c.close().await;
+                db::close(c).await;
                 return Ok(s);
             }
             Err(e) if Instant::now() > deadline => return Err(format!("scratch container did not become ready: {e}").into()),
@@ -131,11 +134,16 @@ impl Scratch {
         rand::thread_rng().fill_bytes(&mut b);
         let name = format!("rizome_{}", hex::encode(b));
         let mut admin = connect(&self.url).await?;
-        sqlx::raw_sql(&format!("CREATE DATABASE {name}")).execute(&mut admin).await
+        db::raw_sql(&format!("CREATE DATABASE {name}")).execute(&mut admin).await
             .map_err(|e| format!("create scratch database: {e}"))?;
-        let _ = admin.close().await;
+        db::close(admin).await;
         let mut u = url::Url::parse(&self.url)?;
         u.set_path(&format!("/{name}"));
+        // A dbname parameter would win over the path.
+        if u.query_pairs().any(|(k, _)| k == "dbname") {
+            let rest: Vec<(String, String)> = u.query_pairs().filter(|(k, _)| k != "dbname").map(|(k, v)| (k.into(), v.into())).collect();
+            u.query_pairs_mut().clear().extend_pairs(rest);
+        }
         let db = open_pool(u.as_str()).await?;
         Ok(TempDB { name, url: u.to_string(), db, admin: self.url.clone() })
     }
@@ -146,15 +154,15 @@ impl TempDB {
     pub async fn drop_db(self) {
         self.db.close().await;
         if let Ok(mut admin) = connect(&self.admin).await {
-            let _ = sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name)).execute(&mut admin).await;
-            let _ = admin.close().await;
+            let _ = db::raw_sql(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name)).execute(&mut admin).await;
+            db::close(admin).await;
         }
     }
 }
 
 /// The server's major version (14..18).
 pub async fn server_major(c: &mut PgConnection) -> Res<i32> {
-    let v: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int").fetch_one(c).await?;
+    let v: i32 = db::query_scalar("SELECT current_setting('server_version_num')::int").fetch_one(c).await?;
     Ok(v / 10000)
 }
 
@@ -168,5 +176,17 @@ mod tests {
         assert!(local_url("postgres://u@127.0.0.1/x").is_ok());
         assert!(local_url("postgres://u@[::1]/x").is_ok());
         assert!(local_url("postgres://u@db.example.com/x").is_err());
+
+        // The drivers also take the host from parameters and the environment.
+        assert!(local_url("postgres://localhost/x?host=db.example.com").is_err());
+        assert!(local_url("postgres://localhost/x?hostaddr=10.0.0.1").is_err());
+        assert!(local_url("postgres:///x?host=localhost&host=db.example.com").is_err());
+        assert!(local_url("postgres://localhost/x?host=/tmp&sslmode=disable").is_ok());
+        assert!(local_url("postgres:///x?hostaddr=127.0.0.1").is_ok());
+        let env = |k: &str| (k == "PGHOST").then(|| "db.example.com".to_string());
+        assert!(check_local("postgres:///x", env).is_err());
+        assert!(check_local("postgres://localhost/x", env).is_ok());
+        assert!(check_local("postgres:///x?host=/tmp", env).is_ok());
+        assert!(check_local("postgres:///x", |_| None).is_ok());
     }
 }

@@ -3,9 +3,7 @@
 //! the other on the pool.
 
 use super::{err, Error, Res};
-use sqlx::postgres::types::Oid;
-use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Row};
+use crate::db::{self, Oid, PgPool, PgRow, Row};
 use std::collections::BTreeMap;
 
 /// A resource in a schema. The name identifies the old and new versions of
@@ -1019,7 +1017,7 @@ impl Fetcher<'_> {
     }
 
     async fn rows(&self, q: &str) -> Res<Vec<PgRow>> {
-        Ok(sqlx::query(q).fetch_all(self.db).await?)
+        Ok(db::query(q).fetch_all(self.db).await?)
     }
 }
 
@@ -1051,7 +1049,7 @@ async fn unsupported(f: &Fetcher<'_>) -> Res<()> {
             add("enum", &schema, &r.try_get::<String, _>("enum_name")?);
         }
     }
-    for r in sqlx::query(GET_PROCS).bind(b'p' as i8).fetch_all(f.db).await? {
+    for r in db::query(GET_PROCS).bind(b'p' as i8).fetch_all(f.db).await? {
         let schema: String = r.try_get("func_schema_name")?;
         if f.keep(&schema) {
             add("procedure", &schema, &r.try_get::<String, _>("func_name")?);
@@ -1137,7 +1135,7 @@ impl Fetcher<'_> {
             }
             let oid: Oid = r.try_get("oid")?;
             let mut columns = Vec::new();
-            for c in sqlx::query(GET_COLUMNS_FOR_TABLE).bind(oid).fetch_all(self.db).await
+            for c in db::query(GET_COLUMNS_FOR_TABLE).bind(oid).fetch_all(self.db).await
                 .map_err(|e| Error::from(e).wrap(format!("GetColumnsForTable({})", oid.0)))? {
                 let collation_name: String = c.try_get("collation_name")?;
                 let collation = if collation_name.is_empty() {
@@ -1294,7 +1292,7 @@ impl Fetcher<'_> {
 
     async fn fetch_functions(&self) -> Res<Vec<Function>> {
         let mut out = Vec::new();
-        for r in sqlx::query(GET_PROCS).bind(b'f' as i8).fetch_all(self.db).await.map_err(|e| Error::from(e).wrap("GetProcs"))? {
+        for r in db::query(GET_PROCS).bind(b'f' as i8).fetch_all(self.db).await.map_err(|e| Error::from(e).wrap("GetProcs"))? {
             let schema: String = r.try_get("func_schema_name")?;
             if !self.keep(&schema) {
                 continue;
@@ -1314,7 +1312,7 @@ impl Fetcher<'_> {
 
     async fn fetch_depends_on_functions(&self, system_catalog: &str, oid: Oid) -> Res<Vec<SchemaQualifiedName>> {
         let mut out = Vec::new();
-        for r in sqlx::query(GET_DEPENDS_ON_FUNCTIONS).bind(system_catalog).bind(oid).fetch_all(self.db).await? {
+        for r in db::query(GET_DEPENDS_ON_FUNCTIONS).bind(system_catalog).bind(oid).fetch_all(self.db).await? {
             out.push(build_proc_name(&r.try_get::<String, _>("func_name")?, &r.try_get::<String, _>("func_identity_arguments")?,
                 &r.try_get::<String, _>("func_schema_name")?));
         }

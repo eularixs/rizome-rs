@@ -4,6 +4,7 @@
 pub mod changeset;
 pub mod cli;
 pub mod config;
+pub mod db;
 pub mod fsys;
 pub mod gitfs;
 pub mod gojson;
