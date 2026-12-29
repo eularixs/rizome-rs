@@ -286,6 +286,9 @@ Read-only commands with `--json`: check, verify, show <node>, log <node>, blame 
 resolve <profile>, plan --db local, render --format sql, diff <a>..<b>,
 feature <label>, matrix.
 
+MCP clients can run `rizome {c}mcp` (stdio): tools check, plan, show,
+resolve, log, blame, same JSON, read-only.
+
 ## Stop and ask a person before
 
 - `rizome force` on any database,

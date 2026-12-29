@@ -323,6 +323,7 @@ fn root() -> Cmd {
             group("scratch", "Manage the local scratch Postgres container", vec![
                 cmd("stop", "Remove the scratch container", Any, vec![flag("pg", FlagKind::Int, "18", "Postgres major")]),
             ]),
+            cmd("mcp", "Model Context Protocol server over stdio (read-only tools)", Zero, vec![]),
         ],
     }
 }
@@ -694,7 +695,7 @@ impl G {
 }
 
 /// Executes rizome with args and returns the exit code.
-pub fn run(args: Vec<String>) -> i32 {
+pub fn run(args: Vec<String>, mcp: fn(&str) -> i32) -> i32 {
     let root = root();
     let json_flag = args.iter().any(|a| a == "--json" || a == "--json=true");
     match parse(&root, &args) {
@@ -711,6 +712,7 @@ pub fn run(args: Vec<String>) -> i32 {
             let o = Out { json: json_flag, strict: false, command: "rizome".into(), warnings: vec![] };
             o.fail(&app::fail(app::CODE_BAD_INPUT, msg, "rizome --help"))
         }
+        Parse::Run(p) if p.path.join(" ") == "mcp" => mcp(&p.str("project")),
         Parse::Run(p) => {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
             rt.block_on(dispatch(p))
