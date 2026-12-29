@@ -93,14 +93,22 @@ impl Target {
 
     /// Runs a @rizome:requires query read-only; true if it returns a row.
     pub async fn requirement(&self, query: &str) -> Res<bool> {
+        self.requirement_within(query, STATEMENT_TIMEOUT).await
+    }
+
+    pub async fn requirement_within(&self, query: &str, timeout: &str) -> Res<bool> {
         let mut conn = self.db.acquire().await?;
         let mut tx = db::begin(&mut conn).await?;
         db::raw_sql("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
-        let row = db::query(query).fetch_optional(&mut *tx).await?;
+        db::raw_sql(&format!("SET LOCAL statement_timeout = '{timeout}'")).execute(&mut *tx).await?;
+        let row = db::query(query).fetch_optional(&mut *tx).await
+            .map_err(|e| db::pg_error(&e).map(|(_, message)| message.into()).unwrap_or_else(|| Box::<dyn std::error::Error + Send + Sync>::from(e)))?;
         tx.rollback().await?;
         Ok(row.is_some())
     }
 }
+
+pub const STATEMENT_TIMEOUT: &str = "30s";
 
 /// Identifies rizome's advisory lock.
 const LOCK_KEY: &str = "hashtext('rizome_migration')";

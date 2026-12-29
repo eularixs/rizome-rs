@@ -3,12 +3,10 @@
 use super::*;
 use crate::db::{self, PgPool, Row};
 use crate::model::Kind;
-use crate::postgres::Catalog;
+use crate::postgres::{Catalog, STATEMENT_TIMEOUT};
 use crate::tree::{Change, TreeNode};
 
 pub const CODE_GATE: &str = "GATE_FAILED";
-
-const GATE_TIMEOUT: &str = "30s";
 
 /// One @rizome:assert of a changed node.
 #[derive(Clone, Debug, Serialize)]
@@ -37,7 +35,7 @@ pub(super) async fn run_gates(db: &PgPool, t: &Tree, changes: &[Change], live: &
     let mut results = Vec::new();
     let mut failed = Errors::new();
     for g in changed_gates(t, &checked) {
-        let res = gate_passes(db, &g.sql, GATE_TIMEOUT).await;
+        let res = gate_passes(db, &g.sql, STATEMENT_TIMEOUT).await;
         let ok = matches!(res, Ok(true));
         results.push(RequirementResult { node: g.node.clone(), sql: g.sql, message: g.message.clone(), ok });
         if ok {
@@ -125,7 +123,7 @@ mod tests {
             ("DO $$ BEGIN COMMIT; END $$", None),
             ("SELECT set_config('transaction_read_only', 'off', false) = 'off' AND w()", None),
         ] {
-            let got = gate_passes(&t.db, query, GATE_TIMEOUT).await;
+            let got = gate_passes(&t.db, query, STATEMENT_TIMEOUT).await;
             assert_eq!(got.clone().ok(), want, "{query}: {got:?}");
         }
         let n: i64 = db::query_scalar("SELECT (SELECT count(*) FROM a) + (SELECT count(*) FROM pg_class WHERE relname = 'evil')")
@@ -133,7 +131,7 @@ mod tests {
         assert_eq!(n, 0, "a gate wrote something");
         let e = gate_passes(&t.db, "SELECT pg_sleep(5) IS NOT NULL", "200ms").await.unwrap_err();
         assert_eq!(e, "canceling statement due to statement timeout");
-        assert_eq!(gate_passes(&t.db, "SELECT true", GATE_TIMEOUT).await, Ok(true), "the connection still works");
+        assert_eq!(gate_passes(&t.db, "SELECT true", STATEMENT_TIMEOUT).await, Ok(true), "the connection still works");
         t.drop_db().await;
     }
 }

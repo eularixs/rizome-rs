@@ -57,6 +57,20 @@ async fn requirement_is_one_read_only_statement() {
 
 #[tokio::test]
 #[ignore]
+async fn requirement_times_out() {
+    assert_eq!(postgres::STATEMENT_TIMEOUT, "30s");
+    let t = temp().await;
+    let target = postgres::open_target(&t.url).await.unwrap();
+    let e = target.requirement_within("SELECT pg_sleep(5)", "200ms").await.unwrap_err();
+    assert_eq!(e.to_string(), "canceling statement due to statement timeout");
+    assert!(target.requirement("SELECT 1 WHERE current_setting('statement_timeout') = '30s'").await.unwrap(), "no timeout on a requirement");
+    assert!(target.requirement("SELECT 1").await.unwrap(), "the connection still works");
+    target.close().await;
+    t.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn gates_apply_and_bundle() {
     let dir = folder("gates");
     let p = init(&dir, Default::default());
