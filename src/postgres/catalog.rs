@@ -62,6 +62,7 @@ pub struct Constraint {
     pub def: String, // pg_get_constraintdef
     pub(crate) cols: i32,
     pub(crate) col1: i32,
+    pub(crate) col_names: Vec<String>,
 }
 
 impl Constraint {
@@ -252,12 +253,13 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>) -> Res<Catalog> {
 
     // Constraints. NOT NULL constraints (PG18 'n') are read from attnotnull.
     for r in rows(conn, &format!("SELECT co.oid::bigint, co.conrelid::bigint, co.conname::text, co.contype::text, pg_get_constraintdef(co.oid, true),
-        coalesce(array_length(co.conkey, 1), 0)::int, coalesce(co.conkey[1], 0)::int, co.conindid::bigint
+        coalesce(array_length(co.conkey, 1), 0)::int, coalesce(co.conkey[1], 0)::int, co.conindid::bigint,
+        ARRAY(SELECT a.attname FROM unnest(co.conkey) WITH ORDINALITY u(num, i) JOIN pg_attribute a ON a.attrelid = co.conrelid AND a.attnum = u.num ORDER BY u.i)
         FROM pg_constraint co JOIN pg_class c ON c.oid = co.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE co.contype IN ('p', 'u', 'c', 'x', 'f') AND c.relkind = 'r' AND {us}
         ORDER BY 2, 3")).await? {
         let (oid, rel, idx): (i64, i64, i64) = (r.try_get(0)?, r.try_get(1)?, r.try_get(7)?);
-        let mut k = Constraint { name: r.try_get(2)?, typ: r.try_get(3)?, def: r.try_get(4)?, cols: r.try_get(5)?, col1: r.try_get(6)?, ..Default::default() };
+        let mut k = Constraint { name: r.try_get(2)?, typ: r.try_get(3)?, def: r.try_get(4)?, cols: r.try_get(5)?, col1: r.try_get(6)?, col_names: r.try_get(8)?, ..Default::default() };
         let Some(tid) = rel_oid.get(&rel).filter(|id| c.tables.contains_key(*id)).cloned() else { continue };
         let t = c.tables.get_mut(&tid).unwrap();
         k.table = t.id.clone();

@@ -362,3 +362,69 @@ async fn apply_renamed_from_unrecorded() {
         t.drop_db().await;
     }
 }
+
+async fn unrecorded(major: i32, before: &str, after: &str) -> (TempDB, app::PlanResult) {
+    let t = temp(major).await;
+    db::raw_sql(before).execute(&t.db).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("rizome-unrecorded-{}", t.name));
+    std::fs::create_dir_all(dir.join("schema")).unwrap();
+    std::fs::write(dir.join("rizome.hcl"), format!("project \"t\" {{\n  postgres = \"{major}\"\n}}\n")).unwrap();
+    std::fs::write(dir.join("schema/t.sql"), after).unwrap();
+    let o = PlanOptions { db: t.url.clone(), allow_hazards: vec!["all".into()], ..Default::default() };
+    let r = app::open(&dir, false).unwrap().apply(o, "test").await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    let r = r.unwrap();
+    assert!(r.applied, "{:?}\n{}", r.plan.errors, r.plan.sql);
+    (t, r.plan)
+}
+
+async fn constraints(db: &PgPool, table: &str) -> String {
+    db::query_scalar(&format!("SELECT string_agg(conname, ' ' ORDER BY conname COLLATE \"C\") FROM pg_constraint WHERE conrelid = '{table}'::regclass AND contype IN ('p', 'u', 'c', 'f')"))
+        .fetch_one(db).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore]
+async fn apply_renamed_from_leaves_hand_made_constraints() {
+    const BEFORE: &str = "CREATE TABLE author (id int PRIMARY KEY);
+CREATE TABLE post (a int, b int, title text, author_id int REFERENCES author (id), PRIMARY KEY (a, b), UNIQUE (a, title));
+CREATE TABLE tag (a int, b int, label text, UNIQUE (a, label));
+ALTER TABLE post ADD CONSTRAINT hand_check CHECK (a <= b), ADD UNIQUE (b, title), ADD CONSTRAINT hand_fk FOREIGN KEY (a) REFERENCES author (id);
+ALTER TABLE tag ADD CONSTRAINT hand_tag_check CHECK (a <= b), ADD UNIQUE (b, label), ADD CONSTRAINT hand_tag_fk FOREIGN KEY (a) REFERENCES author (id);";
+    const AFTER: &str = "CREATE TABLE author (id int PRIMARY KEY);
+-- @rizome:renamed-from table:public.post
+CREATE TABLE article (a int, b int,
+  -- @rizome:renamed-from column:public.post.title
+  headline text, author_id int REFERENCES author (id), PRIMARY KEY (a, b), UNIQUE (a, headline));
+CREATE TABLE tag (a int, b int,
+  -- @rizome:renamed-from column:public.tag.label
+  name text, UNIQUE (a, name));";
+    for major in majors() {
+        let (t, r) = unrecorded(major, BEFORE, AFTER).await;
+        for kept in ["hand_", "b_title_key", "b_label_key", "DROP CONSTRAINT", "ADD CONSTRAINT"] {
+            assert!(!r.sql.contains(kept), "pg{major} plan has {kept}:\n{}", r.sql);
+        }
+        assert_eq!(constraints(&t.db, "article").await, "article_a_headline_key article_author_id_fkey article_pkey hand_check hand_fk post_b_title_key");
+        assert_eq!(constraints(&t.db, "tag").await, "hand_tag_check hand_tag_fk tag_a_name_key tag_b_label_key");
+        t.drop_db().await;
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn apply_renamed_from_keeps_declared_trigger() {
+    const BEFORE: &str = "CREATE TABLE post (id int PRIMARY KEY);
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER post_touch BEFORE UPDATE ON post FOR EACH ROW EXECUTE FUNCTION touch();
+CREATE TRIGGER hand_touch BEFORE DELETE ON post FOR EACH ROW EXECUTE FUNCTION touch();";
+    const AFTER: &str = "-- @rizome:renamed-from table:public.post
+CREATE TABLE article (id int PRIMARY KEY);
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER post_touch BEFORE UPDATE ON article FOR EACH ROW EXECUTE FUNCTION touch();";
+    for major in majors() {
+        let (t, r) = unrecorded(major, BEFORE, AFTER).await;
+        assert!(!r.sql.contains("TRIGGER"), "pg{major}:\n{}", r.sql);
+        assert_eq!(count(&t.db, "pg_trigger WHERE tgrelid = 'article'::regclass AND NOT tgisinternal").await, 2);
+        t.drop_db().await;
+    }
+}

@@ -1,7 +1,7 @@
 //! Planner: moves a database from one schema to another (port of
 //! adapters/postgres/plan.go), on top of the pg-schema-diff port in crate::planner.
 
-use super::{qname, quote_ident, read_catalog, sorted_keys, Catalog, Declared, Res, Table, TempDB, DEFAULT_SCHEMA};
+use super::{qname, quote_ident, read_catalog, sorted_keys, Catalog, Constraint, Declared, Res, Table, TempDB, DEFAULT_SCHEMA};
 use crate::db::{self, Row};
 use crate::model::{self, Error, Errors, Kind};
 use crate::planner::{self, escape_identifier as escape};
@@ -279,6 +279,20 @@ struct Moved<'a> {
     columns: BTreeMap<&'a str, &'a str>,
 }
 
+impl Moved<'_> {
+    fn column<'b>(&'b self, old: &'b str) -> &'b str {
+        self.columns.get(old).copied().unwrap_or(old)
+    }
+
+    fn constraint(&self, k: &Constraint) -> String {
+        if k.name != default_name(&k.typ, &self.table.name, &k.col_names) {
+            return k.name.clone();
+        }
+        let cols: Vec<String> = k.col_names.iter().map(|c| self.column(c).to_string()).collect();
+        default_name(&k.typ, self.name, &cols)
+    }
+}
+
 fn moves<'a>(before: &'a Catalog, renames: &'a BTreeMap<String, String>, wanted: &dyn Fn(&str) -> bool) -> Vec<(&'a str, Moved<'a>)> {
     let mut out: BTreeMap<&str, Moved> = BTreeMap::new();
     for (new, old) in renames {
@@ -313,7 +327,14 @@ pub fn rename_sources(live: &Catalog, renames: &BTreeMap<String, String>, wanted
         if renamed_table {
             out.insert(m.table.id.clone());
         }
-        out.extend(m.table.constraints.iter().map(|k| k.id.clone()));
+        let s = &m.table.schema;
+        out.extend(m.table.constraints.iter()
+            .filter(|k| [k.name.clone(), m.constraint(k)].iter().any(|n| wanted(&model::id(k.kind(), s, m.name, n))))
+            .map(|k| k.id.clone()));
+        let prefix = format!("{}.", model::id(Kind::Trigger, s, &m.table.name, ""));
+        out.extend(live.triggers.keys()
+            .filter(|id| id.strip_prefix(&prefix).is_some_and(|n| wanted(&model::id(Kind::Trigger, s, m.name, n))))
+            .cloned());
         for c in &m.table.columns {
             let to = m.columns.get(c.name.as_str()).copied();
             let name = to.unwrap_or(&c.name);
@@ -338,18 +359,12 @@ async fn rename_statements(db: &db::PgPool, before: &Catalog, to: &Catalog, rena
             columns.push((model::id(Kind::Column, s, m.name, new),
                 format!("ALTER TABLE {} RENAME COLUMN {} TO {}", quoted(s, m.name), escape(from), escape(new))));
         }
-        let new_name = |c: &str| m.columns.get(c).map_or_else(|| c.to_string(), |n| n.to_string());
         let kept: BTreeSet<&str> = to.tables.get(*key).map(|t| t.constraints.iter()
             .chain(t.columns.iter().flat_map(|c| &c.inline)).map(|k| k.name.as_str()).collect()).unwrap_or_default();
-        for r in db::query("SELECT co.conname::text, co.contype::text, ARRAY(SELECT a.attname FROM unnest(co.conkey) WITH ORDINALITY k(n, i)
-            JOIN pg_attribute a ON a.attrelid = co.conrelid AND a.attnum = k.n ORDER BY k.i)
-            FROM pg_constraint co WHERE co.conrelid = to_regclass($1) AND co.contype IN ('p', 'u', 'c', 'x', 'f')")
-            .bind(quoted(s, old)).fetch_all(db).await? {
-            let (name, typ, cols): (String, String, Vec<String>) = (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?);
-            let new_cols: Vec<String> = cols.iter().map(|c| new_name(c)).collect();
-            let (a, b) = (default_name(&typ, old, &cols), default_name(&typ, m.name, &new_cols));
-            if name == a && a != b && !kept.contains(name.as_str()) {
-                constraints.push(((a.clone(), m.name), format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", quoted(s, m.name), escape(&a), escape(&b))));
+        for k in m.table.constraints.iter().chain(m.table.columns.iter().flat_map(|c| &c.inline)) {
+            let new = m.constraint(k);
+            if new != k.name && !kept.contains(k.name.as_str()) {
+                constraints.push(((k.name.clone(), m.name), format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", quoted(s, m.name), escape(&k.name), escape(&new))));
             }
         }
         for r in db::query("SELECT s.relname::text, a.attname::text FROM pg_depend d
@@ -359,7 +374,7 @@ async fn rename_statements(db: &db::PgPool, before: &Catalog, to: &Catalog, rena
             AND d.refobjid = to_regclass($1)")
             .bind(quoted(s, old)).fetch_all(db).await? {
             let (name, col): (String, String) = (r.try_get(0)?, r.try_get(1)?);
-            let (a, b) = (default_name("s", old, std::slice::from_ref(&col)), default_name("s", m.name, &[new_name(&col)]));
+            let (a, b) = (default_name("s", old, std::slice::from_ref(&col)), default_name("s", m.name, &[m.column(&col).to_string()]));
             if name == a && a != b {
                 sequences.push(((a.clone(), m.name), format!("ALTER SEQUENCE {} RENAME TO {}", quoted(s, &a), escape(&b))));
             }
