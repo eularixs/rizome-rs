@@ -45,7 +45,7 @@ impl Out {
     fn done<T: Serialize>(&self, result: Option<&T>, errs: &Errors, failed: bool, text: impl FnOnce(&mut String), next: &str) -> i32 {
         let mut blocking = errs.len();
         if self.strict {
-            blocking += self.warnings.iter().filter(|w| w.code != app::CODE_TRIGGER_ORDER).count();
+            blocking += self.warnings.iter().filter(|w| w.code != app::CODE_TRIGGER_ORDER && w.code != app::CODE_WORKTREE_UNREADABLE).count();
         }
         let next = errs.first().map(|e| e.fix.as_str()).unwrap_or(next);
         let mut w = String::new();
@@ -239,6 +239,7 @@ fn root() -> Cmd {
     let mut check = ref_flags(true);
     check.push(bool_flag("strict", "treat warnings as errors (pre-push hook)"));
     check.push(bool_flag("no-plan", "skip the scratch-database plan"));
+    check.push(bool_flag("worktrees", "compare the changes of every local Git worktree"));
     let mut pr = ref_flags(false);
     pr.push(bool_flag("post", "post it on the current PR with gh"));
     Cmd {
@@ -761,7 +762,7 @@ async fn check(g: &G, a: &Parsed) -> i32 {
     o.strict = a.bool("strict");
     let p = open!(g, o);
     let opts = app::CheckOptions { reference: pick_ref(&p, a.str("against"), a.bool("upstream")), no_plan: a.bool("no-plan") };
-    let r = try_app!(o, p.check(&opts).await);
+    let r = try_app!(o, p.check_with(&opts, a.bool("worktrees")).await);
     o.warnings = r.warnings.clone();
     let next = if r.changes.is_empty() { "" } else { "rizome apply --db local" };
     o.done(Some(&r), &r.errors, false, |w| print_check(w, &r), next)
@@ -769,6 +770,13 @@ async fn check(g: &G, a: &Parsed) -> i32 {
 
 fn print_check(w: &mut String, r: &app::CheckResult) {
     let _ = writeln!(w, "check against {} ({})", r.reference, r.base);
+    if !r.worktrees.is_empty() {
+        let _ = writeln!(w, "\nworktrees ({}), {} overlap(s):", r.worktrees.len(), r.overlaps.len());
+        table(w, &r.worktrees.iter().map(|t| {
+            let branch = if t.branch.is_empty() { "(detached)" } else { &t.branch };
+            vec![t.name.clone(), branch.to_string(), format!("{} changed node(s)", t.changes)]
+        }).collect::<Vec<_>>());
+    }
     if r.changes.is_empty() {
         *w += "no node changes\n";
         return;

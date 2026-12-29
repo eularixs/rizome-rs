@@ -4,7 +4,7 @@ use crate::fsys::MapFs;
 use gix::bstr::ByteSlice;
 use gix::ObjectId;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub type Res<T> = Result<T, String>;
 
@@ -163,6 +163,102 @@ impl Repo {
     pub fn user(&self) -> String {
         self.local().config_snapshot().string("user.name").map(|s| s.to_string()).unwrap_or_default()
     }
+
+    pub(crate) fn worktrees(&self) -> Res<Vec<Worktree>> {
+        let common = self.common_dir()?;
+        let mut out = Vec::new();
+        if common.file_name().is_some_and(|n| n == ".git") {
+            out.push(self.worktree(common.parent().unwrap_or(&common), &common));
+        }
+        let dir = common.join("worktrees");
+        let mut names = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd.map(|e| e.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>().map_err(|e| path_err("open", &dir, &e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => return Err(path_err("open", &dir, &e)),
+        };
+        names.sort();
+        for name in names {
+            let admin = dir.join(&name);
+            let name = name.to_string_lossy().into_owned();
+            out.push(match read_path(&admin.join("gitdir"), "", &admin) {
+                Ok(link) => Worktree { name, ..self.worktree(link.parent().unwrap_or(&link), &admin) },
+                Err(e) => Worktree { name, path: PathBuf::new(), branch: String::new(), head: Err(e), current: false },
+            });
+        }
+        Ok(out)
+    }
+
+    fn worktree(&self, dir: &Path, admin: &Path) -> Worktree {
+        let name = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy().into_owned();
+        let mut branch = String::new();
+        let head = self.worktree_head(dir, admin, &mut branch);
+        let current = matches!((std::fs::canonicalize(dir), std::fs::canonicalize(&self.root)), (Ok(a), Ok(b)) if a == b);
+        Worktree { name, path: dir.to_path_buf(), branch, head, current }
+    }
+
+    fn worktree_head(&self, dir: &Path, admin: &Path, branch: &mut String) -> Res<Hash> {
+        let dot = dir.join(".git");
+        std::fs::metadata(&dot).map_err(|e| path_err("stat", &dot, &e))?;
+        let file = admin.join("HEAD");
+        let head = std::fs::read_to_string(&file).map_err(|e| path_err("open", &file, &e))?;
+        let head = head.trim();
+        let Some(name) = head.strip_prefix("ref: ") else {
+            return Hash::from_hex(head.as_bytes()).map_err(|e| e.to_string());
+        };
+        *branch = name.strip_prefix("refs/heads/").unwrap_or(name).to_string();
+        let r = self.local();
+        let id = match r.try_find_reference(name) {
+            Ok(Some(mut found)) => found.peel_to_id().map(|id| id.detach()).map_err(|e| e.to_string()),
+            Ok(None) => Err("reference not found".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        id.map_err(|e| format!("branch {branch} has no commit: {e}"))
+    }
+
+    fn common_dir(&self) -> Res<PathBuf> {
+        let dot = self.root.join(".git");
+        if std::fs::metadata(&dot).map_err(|e| path_err("stat", &dot, &e))?.is_dir() {
+            return Ok(dot);
+        }
+        let admin = read_path(&dot, "gitdir: ", &self.root)?;
+        let file = admin.join("commondir");
+        match std::fs::metadata(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(admin),
+            _ => read_path(&file, "", &admin),
+        }
+    }
+}
+
+pub(crate) struct Worktree {
+    pub name: String,
+    pub path: PathBuf,
+    pub branch: String,
+    pub head: Res<Hash>,
+    pub current: bool,
+}
+
+fn path_err(op: &str, path: &Path, e: &std::io::Error) -> String {
+    let text = e.to_string();
+    let text = text.split(" (os error").next().unwrap_or_default();
+    let mut rest = text.chars();
+    let first: String = rest.next().map(|c| c.to_lowercase().collect()).unwrap_or_default();
+    format!("{op} {}: {first}{}", path.display(), rest.as_str())
+}
+
+fn read_path(file: &Path, prefix: &str, base: &Path) -> Res<PathBuf> {
+    let text = std::fs::read_to_string(file).map_err(|e| path_err("open", file, &e))?;
+    let text = text.trim();
+    let mut out = PathBuf::new();
+    for c in base.join(text.strip_prefix(prefix).unwrap_or(text)).components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -186,6 +186,10 @@ pub struct CheckResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gates: Vec<Gate>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worktrees: Vec<WorktreeInfo>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overlaps: Vec<Overlap>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Errors,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Errors,
@@ -212,10 +216,14 @@ fn or_dash(s: &str) -> &str {
 impl Project {
     /// rizome check: dependents, cost, hazards, conflicts, coverage.
     pub async fn check(&self, o: &CheckOptions) -> Result<CheckResult, Errors> {
+        self.check_with(o, false).await
+    }
+
+    pub(crate) async fn check_with(&self, o: &CheckOptions, worktrees: bool) -> Result<CheckResult, Errors> {
         let b = self.load_branch(&o.reference).await?;
         let mut r = CheckResult {
             reference: b.reference.clone(), base: b.base.source.name.clone(), changes: b.changes.clone(), dependents: vec![],
-            plan: None, plan_sql: String::new(), conflicts: vec![], profiles: b.impact(), gates: changed_gates(&b.cur.tree, &b.changes), errors: vec![],
+            plan: None, plan_sql: String::new(), conflicts: vec![], profiles: b.impact(), gates: changed_gates(&b.cur.tree, &b.changes), worktrees: vec![], overlaps: vec![], errors: vec![],
             warnings: b.cur.tree.warnings.clone(),
         };
         r.warnings.extend(trigger_warnings(&b));
@@ -239,6 +247,9 @@ impl Project {
                     r.plan = Some(plan);
                 }
             }
+        }
+        if worktrees {
+            self.check_worktrees(&b, &mut r).await?;
         }
         Ok(r)
     }

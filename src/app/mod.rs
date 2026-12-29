@@ -15,7 +15,9 @@ mod gates;
 mod matrix;
 mod rollback;
 mod triggers;
+mod worktrees;
 
+pub use worktrees::*;
 pub use feature::*;
 pub use gates::*;
 pub use matrix::*;
