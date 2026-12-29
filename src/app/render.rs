@@ -93,9 +93,40 @@ fn render_hcl(t: &Tree, keep: Option<&(dyn Fn(&str) -> bool + Sync)>) -> String 
                 w.attrs(&[("feature", q(&n.own)), ("hash", q(&n.hash)), ("uses", hclfile::list(&n.uses)), ("query", q(&jstr(def.get("query"))))]);
                 w.close();
             }
-            Kind::Function => {
-                w.open(&format!("function {}", hclfile::quote(&strip(id, "function:"))));
+            Kind::Function | Kind::Procedure => {
+                w.open(&format!("{} {}", n.kind, hclfile::quote(&strip(id, &format!("{}:", n.kind)))));
                 w.attrs(&[("feature", q(&n.own)), ("hash", q(&n.hash)), ("uses", hclfile::list(&n.uses)), ("declared_uses", list_or_empty(&n.declared))]);
+                w.close();
+            }
+            Kind::Enum => {
+                w.open(&format!("enum {}", hclfile::quote(&strip(id, "enum:"))));
+                let labels: Vec<String> = def.get("labels").and_then(Value::as_array).into_iter().flatten().map(|v| jstr(Some(v))).collect();
+                w.attrs(&[("feature", q(&n.own)), ("hash", q(&n.hash)), ("labels", hclfile::list(&labels))]);
+                w.close();
+            }
+            Kind::Domain => {
+                w.open(&format!("domain {}", hclfile::quote(&strip(id, "domain:"))));
+                let nullable = if def.get("not_null") == Some(&Value::Bool(true)) { "false".to_string() } else { String::new() };
+                w.attrs(&[("feature", q(&n.own)), ("hash", q(&n.hash)), ("type", q(&jstr(def.get("type")))), ("null", nullable),
+                    ("default", q(&jstr(def.get("default")))), ("constraints", constraints_list(def.get("constraints")))]);
+                w.close();
+            }
+            Kind::Sequence => {
+                w.open(&format!("sequence {}", hclfile::quote(&strip(id, "sequence:"))));
+                w.attrs(&[("feature", q(&n.own)), ("hash", q(&n.hash)), ("type", q(&jstr(def.get("type")))),
+                    ("start", jstr(def.get("start"))), ("increment", jstr(def.get("increment"))), ("min", jstr(def.get("min"))),
+                    ("max", jstr(def.get("max"))), ("cache", jstr(def.get("cache"))), ("cycle", jstr(def.get("cycle")))]);
+                w.close();
+            }
+            Kind::Matview => {
+                w.open(&format!("matview {}", hclfile::quote(&strip(id, "matview:"))));
+                w.attrs(&[("feature", q(&n.own)), ("hash", q(&n.hash)), ("uses", hclfile::list(&n.uses)), ("query", q(&jstr(def.get("query"))))]);
+                for cid in children.get(id.as_str()).map(|v| v.as_slice()).unwrap_or_default() {
+                    let c = &t.nodes[*cid];
+                    w.open(&format!("index {}", hclfile::quote(&name(cid))));
+                    w.attrs(&[("def", q(&jstr(def_map(c).get("def")))), ("online", bool_str(c.online)), ("feature", q(&c.own)), ("hash", q(&c.hash))]);
+                    w.close();
+                }
                 w.close();
             }
             Kind::Extension => {

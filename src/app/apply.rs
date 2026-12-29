@@ -397,7 +397,7 @@ fn base_errors(d: &Desired, stored: &BTreeMap<String, NodeState>, ts: &TargetSta
     let Some(v) = version::find(&d.loaded.versions, &ts.version) else { return vec![] };
     let mut errs = Errors::new();
     for (id, h) in &v.nodes {
-        if let Some(s) = stored.get(id).filter(|s| &s.hash != h) {
+        if let Some(s) = stored.get(id).filter(|s| &s.hash != h && d.hashes.get(id) != Some(&s.hash)) {
             errs.push(model::Error::new(CODE_BASE_MISMATCH, id, Pos::default(),
                 format!("target records version {}, which pins {h}, but the node is at {}", ts.version, s.hash),
                 "find who changed the target (rizome status --db), then plan again"));
@@ -493,3 +493,21 @@ impl Project {
 }
 
 use crate::model::Pos;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_accepts_a_node_already_at_the_desired_hash() {
+        let mut loaded = Loaded::empty("t");
+        loaded.versions = vec![version::Version { name: "main/1.0.0".into(), nodes: [("enum:public.s".to_string(), "old".to_string())].into(), ..Default::default() }];
+        let mut d = Desired::new("t".into(), String::new(), String::new(), loaded, None);
+        d.hashes.insert("enum:public.s".into(), "new".into());
+        let ts = TargetState { version: "main/1.0.0".into(), ..Default::default() };
+        for (hash, want) in [("old", 0), ("new", 0), ("other", 1)] {
+            let stored = [("enum:public.s".to_string(), NodeState { hash: hash.into(), ..Default::default() })].into();
+            assert_eq!(base_errors(&d, &stored, &ts, &PlanOptions::default()).len(), want, "{hash}");
+        }
+    }
+}

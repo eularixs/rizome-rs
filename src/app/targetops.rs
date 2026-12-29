@@ -165,7 +165,7 @@ impl Project {
             }
             if n.renamed {
                 seq_errs.push(model::Error::new(CODE_SEQUENCE, &n.column, Pos::default(),
-                    format!("its sequence {} is not named like serial's, and state files have no CREATE SEQUENCE", n.sequence),
+                    format!("its sequence {} is not named like serial's, and a column's own sequence can only be written as serial", n.sequence),
                     format!("rename it on {db}: ALTER SEQUENCE {} RENAME TO {}, then pull again", n.sequence, postgres::quote_ident(&n.want))));
                 continue;
             }
@@ -179,7 +179,8 @@ impl Project {
         let ann = |id: &str| wt.schema.nodes.get(id).cloned();
         let rendered = live.render(&order, Some(&keep), Some(&ann));
         let sdir = &self.cfg.project.schema_dir;
-        let mut res = PullResult { warnings: seq_warns, ..Default::default() };
+        let unsupported = postgres::unsupported(&t.db).await.map_err(target_down)?;
+        let mut res = PullResult { warnings: seq_warns.into_iter().chain(unsupported).collect(), ..Default::default() };
         let mut files: BTreeMap<String, String> = BTreeMap::new();
         let read_file = |f: &str| std::fs::read_to_string(self.dir.join(f));
 
@@ -229,7 +230,7 @@ impl Project {
             // A changed function's privileges come from the target: drop its
             // GRANT/REVOKE statements and write the target's after it. A
             // statement that names several functions takes all of them along.
-            let mut regrant: BTreeSet<String> = changed.iter().filter(|id| placed.contains(*id) && id.starts_with("function:")).cloned().collect();
+            let mut regrant: BTreeSet<String> = changed.iter().filter(|id| placed.contains(*id) && (id.starts_with("function:") || id.starts_with("procedure:"))).cloned().collect();
             let mut grew = true;
             while grew {
                 grew = false;
