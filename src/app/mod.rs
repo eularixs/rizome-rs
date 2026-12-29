@@ -16,7 +16,9 @@ mod matrix;
 mod rollback;
 mod triggers;
 mod worktrees;
+mod dev;
 
+pub use dev::*;
 pub use worktrees::*;
 pub use feature::*;
 pub use gates::*;
@@ -75,6 +77,8 @@ pub struct Project {
     pub progress: bool, // progress messages on stderr
     pub now: fn() -> chrono::DateTime<chrono::Local>,
     scratches: Mutex<HashMap<i32, Scratch>>,
+    pub(crate) cli: bool,
+    dev_database: Mutex<String>,
 }
 
 /// Locates rizome.hcl in dir, dir/db or a parent of dir.
@@ -108,7 +112,7 @@ fn open_as(dir: &Path, progress: bool, untrusted: bool) -> Result<Project, Error
     let root = find(dir).map_err(|e| fail(CODE_NO_PROJECT, e, "run rizome init, or pass --project <dir>"))?;
     let cfg = config::read(&root, untrusted).map_err(|e| fail(CODE_CONFIG, e, format!("fix {}", config::FILE_NAME)))?;
     let repo = gitfs::open(&root).map_err(|e| fail(CODE_GIT, e, ""))?;
-    Ok(Project { store: Store::open(&root), dir: root, cfg, repo, progress, now: chrono::Local::now, scratches: Default::default() })
+    Ok(Project { store: Store::open(&root), dir: root, cfg, repo, progress, now: chrono::Local::now, scratches: Default::default(), cli: false, dev_database: Default::default() })
 }
 
 pub fn scratch_err(err: impl std::fmt::Display) -> Errors {

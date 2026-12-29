@@ -297,6 +297,10 @@ fn root() -> Cmd {
             group("profile", "Profiles", vec![
                 cmd("rollback <profile> <revision>", "Restore the selection of an earlier revision from Git history", Exact(2), vec![]),
             ]),
+            group("dev", "One local database per Git worktree", vec![
+                cmd("up", "Create this worktree's database from the schema at the merge base", Zero, vec![]),
+                cmd("down", "Drop the database that dev up created for this worktree", Zero, vec![]),
+            ]),
             group("skills", "Agent skill and rule files", vec![
                 cmd("update", "Refresh the agent files that exist, keeping the local section", Zero,
                     vec![str_flag("agents", "claude,cursor,codex (default: every one that exists)")]),
@@ -667,7 +671,9 @@ impl G {
 
     /// Loads the project or prints why it cannot.
     fn open(&self, o: &Out) -> Result<Project, i32> {
-        app::open(std::path::Path::new(&self.project), !self.json).map_err(|errs| o.fail(&errs))
+        let mut p = app::open(std::path::Path::new(&self.project), !self.json).map_err(|errs| o.fail(&errs))?;
+        p.cli = true;
+        Ok(p)
     }
 }
 
@@ -726,6 +732,8 @@ async fn dispatch(p: Parsed) -> i32 {
         "matrix" => matrix(&g, &p).await,
         "profile rollback" => profile_rollback(&g, &p),
         "skills update" => skills_update(&g, &p),
+        "dev up" => dev_up(&g).await,
+        "dev down" => dev_down(&g).await,
         other => unreachable!("command {other}"),
     }
 }
@@ -940,7 +948,8 @@ fn bundle_cache(p: &mut Project, opts: &app::PlanOptions) {
 }
 
 fn print_plan(w: &mut String, r: &app::PlanResult) {
-    let _ = writeln!(w, "target    {} (Postgres {})", r.target, r.major);
+    let db = if r.database.is_empty() { String::new() } else { format!(", database {}", r.database) };
+    let _ = writeln!(w, "target    {} (Postgres {}{db})", r.target, r.major);
     let _ = writeln!(w, "current   {} snapshot {}", or_none(&r.current.version), or_none(&r.current.snapshot));
     let _ = writeln!(w, "desired   {} snapshot {}", r.desired.name, r.desired.snapshot);
     if r.drift.is_empty() {
@@ -1280,6 +1289,29 @@ fn profile_rollback(g: &G, a: &Parsed) -> i32 {
     o.done(Some(&r), &vec![], false, |w| {
         let _ = writeln!(w, "profile {}: restored the selection of revision {} as revision {} ({})", r.profile, r.restored, r.revision, r.file);
     }, &format!("rizome resolve {}", r.profile))
+}
+
+async fn dev_up(g: &G) -> i32 {
+    let o = g.out("dev up");
+    let p = open!(g, o);
+    let r = try_app!(o, p.dev_up().await);
+    o.done(Some(&r), &vec![], false, |w| {
+        let state = if r.created { "created" } else { "already there" };
+        let _ = writeln!(w, "database {} {state} for branch {} ({})", r.database, r.branch, r.merge_base);
+    }, "rizome apply --db local")
+}
+
+async fn dev_down(g: &G) -> i32 {
+    let o = g.out("dev down");
+    let p = open!(g, o);
+    let r = try_app!(o, p.dev_down().await);
+    o.done(Some(&r), &vec![], false, |w| {
+        if r.dropped {
+            let _ = writeln!(w, "dropped database {}", r.database);
+        } else {
+            let _ = writeln!(w, "database {} is already gone", r.database);
+        }
+    }, "")
 }
 
 fn skills_update(g: &G, a: &Parsed) -> i32 {

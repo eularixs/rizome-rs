@@ -138,7 +138,8 @@ impl Project {
             if t.url.is_empty() {
                 return Err(fail(CODE_NO_TARGET, format!("target {db} has no URL (is its environment variable set?)"), "export the variable named in rizome.hcl"));
             }
-            return Ok((t.url.clone(), Some(t.clone())));
+            let url = if db == DEV_TARGET { self.dev_url(t)? } else { t.url.clone() };
+            return Ok((url, Some(t.clone())));
         }
         if db.contains("://") {
             return Ok((db.to_string(), None));
@@ -162,6 +163,8 @@ pub struct PlanOptions {
 #[derive(Clone, Serialize)]
 pub struct PlanResult {
     pub target: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub database: String,
     #[serde(rename = "server_major")]
     pub major: i32,
     pub current: TargetState,
@@ -358,7 +361,8 @@ impl Project {
                 }
             }
         }
-        Ok(PlanResult { target: o.db.clone(), major, current: ts, desired: d, drift, bases, changes, requirements,
+        let database = if o.db == DEV_TARGET { self.dev_database.lock().unwrap().clone() } else { String::new() };
+        Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: d, drift, bases, changes, requirements,
             gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings })
     }
 
