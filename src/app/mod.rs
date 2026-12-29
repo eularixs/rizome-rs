@@ -17,7 +17,9 @@ mod rollback;
 mod triggers;
 mod worktrees;
 mod dev;
+mod product;
 
+pub(crate) use product::*;
 pub use dev::*;
 pub use worktrees::*;
 pub use feature::*;

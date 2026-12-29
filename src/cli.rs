@@ -142,6 +142,7 @@ enum FlagKind {
     Bool,
     Str,
     Int,
+    Array,
 }
 
 struct Flag {
@@ -297,6 +298,14 @@ fn root() -> Cmd {
             group("profile", "Profiles", vec![
                 cmd("rollback <profile> <revision>", "Restore the selection of an earlier revision from Git history", Exact(2), vec![]),
             ]),
+            group("product", "Product releases across several databases", vec![
+                cmd("install <file|product/release> --db <database>=<url> ...", "Install a product release: check every database, then apply each bundle", Exact(1), vec![
+                    flag("db", FlagKind::Array, "", "<database>=<postgres URL>, once per database in the release"),
+                    flag("pubkey", FlagKind::Str, &std::env::var("RIZOME_SIGNING_PUBKEY").unwrap_or_default(), "public key that signed the bundles"),
+                    bool_flag("insecure-skip-signature", "do not verify the bundle signatures"),
+                    str_flag("allow-hazards", "approve hazards on every database: comma-separated types, or all"),
+                ]),
+            ]),
             group("dev", "One local database per Git worktree", vec![
                 cmd("up", "Create this worktree's database from the schema at the merge base", Zero, vec![]),
                 cmd("down", "Drop the database that dev up created for this worktree", Zero, vec![]),
@@ -340,6 +349,10 @@ impl Parsed {
 
     fn bool(&self, name: &str) -> bool {
         self.vals.get(name).is_some_and(|v| v == "true")
+    }
+
+    fn array(&self, name: &str) -> Vec<String> {
+        self.str(name).split('\0').filter(|_| self.set.iter().any(|s| s == name)).map(str::to_string).collect()
     }
 
     fn arg(&self, i: usize) -> String {
@@ -453,6 +466,8 @@ fn parse(root: &Cmd, args: &[String]) -> Parse {
             FlagKind::Int => v.parse::<i64>().map(|n| n.to_string())
                 .map_err(|_| format!("invalid argument {v:?} for {shown:?} flag: strconv.ParseInt: parsing {v:?}: invalid syntax"))?,
             FlagKind::Str => v.to_string(),
+            FlagKind::Array if p.set.iter().any(|s| s == f.name) => format!("{}\0{v}", p.str(f.name)),
+            FlagKind::Array => v.to_string(),
         };
         p.vals.insert(f.name.into(), v);
         p.set.push(f.name.into());
@@ -576,6 +591,7 @@ fn flag_usages(flags: &[&Flag]) -> String {
         match f.kind {
             FlagKind::Str => line += " string",
             FlagKind::Int => line += " int",
+            FlagKind::Array => line += " stringArray",
             FlagKind::Bool => {}
         }
         maxlen = maxlen.max(line.len());
@@ -583,7 +599,7 @@ fn flag_usages(flags: &[&Flag]) -> String {
         let zero = match f.kind {
             FlagKind::Bool => f.default == "false",
             FlagKind::Int => f.default == "0",
-            FlagKind::Str => f.default.is_empty(),
+            FlagKind::Str | FlagKind::Array => f.default.is_empty(),
         };
         if !zero {
             usage += &if f.kind == FlagKind::Str { format!(" (default {:?})", f.default) } else { format!(" (default {})", f.default) };
@@ -734,6 +750,7 @@ async fn dispatch(p: Parsed) -> i32 {
         "skills update" => skills_update(&g, &p),
         "dev up" => dev_up(&g).await,
         "dev down" => dev_down(&g).await,
+        "product install" => product_install(&g, &p).await,
         other => unreachable!("command {other}"),
     }
 }
@@ -1289,6 +1306,40 @@ fn profile_rollback(g: &G, a: &Parsed) -> i32 {
     o.done(Some(&r), &vec![], false, |w| {
         let _ = writeln!(w, "profile {}: restored the selection of revision {} as revision {} ({})", r.profile, r.restored, r.revision, r.file);
     }, &format!("rizome resolve {}", r.profile))
+}
+
+async fn product_install(g: &G, a: &Parsed) -> i32 {
+    let o = g.out("product install");
+    let mut pub_key = a.str("pubkey");
+    let insecure = a.bool("insecure-skip-signature");
+    if pub_key.is_empty() && !insecure {
+        return o.fail(&app::fail(app::CODE_NO_KEY, "a bundle needs --pubkey to verify its signature", "pass --pubkey <vendor>.pub"));
+    }
+    if insecure {
+        pub_key.clear();
+    }
+    let hz = a.str("allow-hazards");
+    let opts = app::ProductOptions {
+        release: a.arg(0), dir: g.project.clone(), dbs: a.array("db"), pub_key,
+        allow_hazards: if hz.is_empty() { vec![] } else { hz.split(',').map(str::to_string).collect() },
+        progress: !g.json, cache: user_cache_dir().join("rizome").join("bundles"),
+    };
+    let r = try_app!(o, app::product_install(&opts).await);
+    o.done(Some(&r), &r.errors, false, |w| print_product(w, &r), "")
+}
+
+fn print_product(w: &mut String, r: &app::ProductResult) {
+    let _ = writeln!(w, "product   {}/{}\n", r.product, r.release);
+    let mut rows = Vec::new();
+    for d in &r.databases {
+        if let Some(check) = &d.check {
+            let _ = writeln!(w, "database {}", d.name);
+            print_plan(w, check);
+            w.push('\n');
+        }
+        rows.push(vec![d.name.clone(), d.version.clone(), d.status.to_string()]);
+    }
+    table(w, &rows);
 }
 
 async fn dev_up(g: &G) -> i32 {
