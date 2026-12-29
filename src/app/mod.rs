@@ -10,7 +10,11 @@ mod targetops;
 mod tooling;
 mod render;
 mod verify;
+mod gates;
+mod triggers;
 
+pub use gates::*;
+pub use triggers::*;
 pub use apply::*;
 pub use branch::*;
 pub use diagram::*;

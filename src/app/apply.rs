@@ -173,12 +173,16 @@ pub struct PlanResult {
     pub changes: Vec<Change>,
     #[serde(serialize_with = "nil_vec")]
     pub requirements: Vec<RequirementResult>,
+    #[serde(serialize_with = "nil_vec")]
+    pub gates: Vec<RequirementResult>,
     pub plan: Option<Plan>,
     pub sql: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub differs_from_reviewed: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Errors,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Errors,
 }
 
 /// One @rizome:requires check (BD-3).
@@ -280,6 +284,8 @@ impl Project {
             }
         }
 
+        let (gates, warnings) = run_gates(&t.db, &d.loaded.tree, &changes, &live).await;
+
         // Roles are cluster-level and never created by rizome (FN-6 grants).
         // Only GRANTs on functions this target ships need their grantees there.
         let mut roles: BTreeMap<String, Pos> = BTreeMap::new();
@@ -353,7 +359,7 @@ impl Project {
             }
         }
         Ok(PlanResult { target: o.db.clone(), major, current: ts, desired: d, drift, bases, changes, requirements,
-            plan: Some(plan), sql, differs_from_reviewed, errors })
+            gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings })
     }
 
     /// Copies the target's managed objects onto a scratch database.
@@ -458,6 +464,8 @@ impl Project {
     async fn apply_locked(&self, t: &Target, sess: &mut postgres::Session, o: &PlanOptions, d: Desired, command: &str) -> Result<ApplyResult, Errors> {
         let pr = self.plan_on(t, o, d).await?;
         let mut res = ApplyResult { plan: pr, applied: false };
+        let gated = std::mem::take(&mut res.plan.warnings);
+        res.plan.errors.extend(gated);
         if !res.plan.errors.is_empty() {
             return Ok(res);
         }

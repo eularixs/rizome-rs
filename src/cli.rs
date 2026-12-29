@@ -45,7 +45,7 @@ impl Out {
     fn done<T: Serialize>(&self, result: Option<&T>, errs: &Errors, failed: bool, text: impl FnOnce(&mut String), next: &str) -> i32 {
         let mut blocking = errs.len();
         if self.strict {
-            blocking += self.warnings.len();
+            blocking += self.warnings.iter().filter(|w| w.code != app::CODE_TRIGGER_ORDER).count();
         }
         let next = errs.first().map(|e| e.fix.as_str()).unwrap_or(next);
         let mut w = String::new();
@@ -769,6 +769,11 @@ fn print_check(w: &mut String, r: &app::CheckResult) {
                 let _ = writeln!(w, "  ! {}: {}", h.typ, h.message);
             }
         }
+    }
+    if !r.gates.is_empty() {
+        *w += "\ngates (checked on the target by plan and apply):\n";
+        table(w, &r.gates.iter().map(|g| vec![g.node.clone(), format!("{} | {}", g.sql, g.message)]).collect::<Vec<_>>());
+    } else if r.plan.is_some() {
         *w += "gates: none\n";
     }
     if !r.profiles.is_empty() {
@@ -919,6 +924,8 @@ fn print_plan(w: &mut String, r: &app::PlanResult) {
     }
     let ok = r.requirements.iter().filter(|q| q.ok).count();
     let _ = writeln!(w, "requires  {ok}/{} met", r.requirements.len());
+    let passed = r.gates.iter().filter(|q| q.ok).count();
+    let _ = writeln!(w, "gates     {passed}/{} passed", r.gates.len());
     if let Some(d) = r.differs_from_reviewed {
         let _ = writeln!(w, "differs from reviewed plan? {d}");
     }
@@ -940,7 +947,7 @@ fn print_plan(w: &mut String, r: &app::PlanResult) {
 }
 
 async fn plan(mut g: G, a: &Parsed) -> i32 {
-    let o = g.out("plan");
+    let mut o = g.out("plan");
     let mut opts = plan_options(a);
     if let Err(code) = prepare(&mut g, &o, a, &mut opts) {
         return code;
@@ -959,6 +966,7 @@ async fn plan(mut g: G, a: &Parsed) -> i32 {
     if !out.is_empty() {
         next += &format!(" --plan {out}");
     }
+    o.warnings = r.warnings.clone();
     o.done(Some(&r), &r.errors, false, |w| print_plan(w, &r), &next)
 }
 

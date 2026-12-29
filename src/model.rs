@@ -141,6 +141,7 @@ pub struct Node {
     pub uses: Vec<String>,
     pub online: bool,
     pub requires: Vec<Requirement>,
+    pub gates: Vec<Requirement>,
     pub renamed_from: String,
 
     /// Index of the statement that creates this node in Schema::statements.
@@ -161,6 +162,7 @@ impl Node {
             uses: Vec::new(),
             online: false,
             requires: Vec::new(),
+            gates: Vec::new(),
             renamed_from: String::new(),
             stmt: 0,
         }
@@ -347,8 +349,7 @@ pub enum Target {
 static ANNOT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@(engine|rizome):([a-z-]+)\s*(.*)$").unwrap());
 static FEATURE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$").unwrap());
 
-const KNOWN_ANNOTATIONS: [&str; 5] = ["feature", "uses", "online", "requires", "renamed-from"];
-const LATER_ANNOTATIONS: [&str; 1] = ["assert"];
+const KNOWN_ANNOTATIONS: [&str; 6] = ["feature", "uses", "online", "requires", "assert", "renamed-from"];
 
 fn quote(s: &str) -> String {
     format!("\"{s}\"")
@@ -378,15 +379,9 @@ pub fn parse_annotations(comments: &[Comment]) -> (Vec<Annotation>, Errors) {
         };
         let name = m[2].to_string();
         let value = m[3].trim().to_string();
-        if LATER_ANNOTATIONS.contains(&name.as_str()) {
-            errs.push(Error::new(CODE_UNSUPPORTED_ANNOT, "", c.pos.clone(),
-                format!("annotation @rizome:{name} is not supported in this release"), "remove it"));
-            last = None;
-            continue;
-        }
         if !KNOWN_ANNOTATIONS.contains(&name.as_str()) {
             errs.push(Error::new(CODE_UNKNOWN_ANNOTATION, "", c.pos.clone(),
-                format!("unknown annotation @{}:{}", &m[1], name), "use one of feature, uses, online, requires, renamed-from"));
+                format!("unknown annotation @{}:{}", &m[1], name), "use one of feature, uses, online, requires, assert, renamed-from"));
             last = None;
             continue;
         }
@@ -461,6 +456,11 @@ pub fn apply(n: &mut Node, anns: &[Annotation], t: Target) -> Errors {
                 None => bad(a, CODE_BAD_ANNOTATION, "@rizome:requires needs a query and a message".into(),
                     "write -- @rizome:requires <sql> | <message>"),
             },
+            "assert" => match split_requirement(&a.value) {
+                Some(r) => n.gates.push(r),
+                None => bad(a, CODE_BAD_ANNOTATION, "@rizome:assert needs a query and a message".into(),
+                    "write -- @rizome:assert <sql> | <message>"),
+            },
             _ => {}
         }
     }
@@ -514,6 +514,20 @@ mod tests {
         assert_eq!(parse_id("function:public.f(integer,text)"), Some(Kind::Function));
         assert_eq!(parse_id("schema:billing"), Some(Kind::Schema));
         assert_eq!(parse_id("nope:public.x"), None);
+    }
+
+    #[test]
+    fn assert_annotation() {
+        let comments: Vec<Comment> = [" @rizome:assert SELECT 'a' || 'b' = 'ab'", "   | joined", " @rizome:assert SELECT true"]
+            .iter().map(|t| Comment { text: t.to_string(), pos: Pos::default() }).collect();
+        let (anns, errs) = parse_annotations(&comments);
+        assert!(errs.is_empty(), "{errs:?}");
+        let mut n = Node::new("table:public.t".into(), Kind::Table, "public", "t");
+        let errs = apply(&mut n, &anns, Target::Statement);
+        assert_eq!(n.gates, vec![Requirement { sql: "SELECT 'a' || 'b' = 'ab'".into(), message: "joined".into() }]);
+        assert_eq!(errs.iter().map(|e| e.code.as_str()).collect::<Vec<_>>(), vec![CODE_BAD_ANNOTATION]);
+        let errs = apply(&mut n, &anns[..1], Target::Element);
+        assert_eq!(errs[0].code, CODE_MISPLACED_ANNOTATION);
     }
 
     #[test]

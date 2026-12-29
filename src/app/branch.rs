@@ -184,6 +184,8 @@ pub struct CheckResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<ProfileImpact>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gates: Vec<Gate>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Errors,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Errors,
@@ -213,8 +215,10 @@ impl Project {
         let b = self.load_branch(&o.reference).await?;
         let mut r = CheckResult {
             reference: b.reference.clone(), base: b.base.source.name.clone(), changes: b.changes.clone(), dependents: vec![],
-            plan: None, plan_sql: String::new(), conflicts: vec![], profiles: b.impact(), errors: vec![], warnings: b.cur.tree.warnings.clone(),
+            plan: None, plan_sql: String::new(), conflicts: vec![], profiles: b.impact(), gates: changed_gates(&b.cur.tree, &b.changes), errors: vec![],
+            warnings: b.cur.tree.warnings.clone(),
         };
+        r.warnings.extend(trigger_warnings(&b));
         for ch in &b.changes {
             if ch.op == "recreated" {
                 r.dependents.push(Dependent { node: ch.id.clone(), pos: b.pos(&ch.id), change: ch.change.clone() });
@@ -396,16 +400,18 @@ impl Project {
         c.plan = plan.sql();
         c.cost = plan.cost.clone();
         c.hazards = Some(plan.hazards.iter().map(|h| format!("{}: {}", h.typ, h.message)).collect());
-        c.gates = Some(vec![]);
         let mut checks = vec!["plan validated on scratch DB"];
         checks.push(if b.cur.tree.verified { "plpgsql_check available" } else { "plpgsql_check unavailable (PL/pgSQL unverified)" });
         c.checks = checks.join(" · ");
         let mut req = Vec::new();
+        let mut gates = Vec::new();
         for id in &ids {
             if let Some(n) = b.cur.tree.nodes.get(id) {
                 req.extend(n.requires.iter().map(|r| format!("{} | {}", r.sql, r.message)));
+                gates.extend(n.gates.iter().map(|r| format!("{} | {}", r.sql, r.message)));
             }
         }
+        c.gates = Some(gates);
         c.requires = if req.is_empty() { None } else { Some(req) };
         c.diagram = diagram(&b.base.tree, &b.cur.tree, &c.nodes);
         Ok(())

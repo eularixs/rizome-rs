@@ -38,6 +38,8 @@ pub struct TreeNode {
     pub online: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_vec")]
     pub requires: Vec<Requirement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_vec")]
+    pub gates: Vec<Requirement>,
     #[serde(default, rename = "declared_uses", skip_serializing_if = "Vec::is_empty", deserialize_with = "null_vec")]
     pub declared: Vec<String>,
     pub def: Box<RawValue>,
@@ -58,7 +60,7 @@ impl Tree {
             let h = &hashes[id];
             let mut tn = TreeNode {
                 kind: n.kind, hash: h.full.clone(), iface: h.iface.clone(), uses: g.uses(id), feature: g.feature(id),
-                own: String::new(), parent: String::new(), pos: Pos::default(), online: false, requires: vec![], declared: vec![],
+                own: String::new(), parent: String::new(), pos: Pos::default(), online: false, requires: vec![], gates: vec![], declared: vec![],
                 def: RawValue::from_string(n.def.clone()).expect("canonical definitions are JSON"),
             };
             if let Some(s) = &n.src {
@@ -67,6 +69,7 @@ impl Tree {
                 tn.pos = s.pos.clone();
                 tn.online = s.online;
                 tn.requires = s.requires.clone();
+                tn.gates = s.gates.clone();
                 tn.declared = s.uses.clone();
             }
             nodes.insert(id.clone(), tn);

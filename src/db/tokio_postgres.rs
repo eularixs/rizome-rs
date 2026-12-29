@@ -469,11 +469,19 @@ pub struct PgRow(tokio_postgres::Row);
 pub trait Row {
     /// The column at an index or with a name.
     fn try_get<T: FromSqlOwned, I: RowIndex + fmt::Display>(&self, i: I) -> Res<T>;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl Row for PgRow {
     fn try_get<T: FromSqlOwned, I: RowIndex + fmt::Display>(&self, i: I) -> Res<T> {
         Ok(self.0.try_get(i)?)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
     }
 }
 

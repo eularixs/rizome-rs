@@ -51,6 +51,9 @@ fn annotation_lines(n: Option<&model::Node>, indent: &str, element: bool) -> Str
     for r in &n.requires {
         b += &format!("{indent}-- @rizome:requires {}\n{indent}--   | {}\n", r.sql, r.message);
     }
+    for r in &n.gates {
+        b += &format!("{indent}-- @rizome:assert {}\n{indent}--   | {}\n", r.sql, r.message);
+    }
     b
 }
 

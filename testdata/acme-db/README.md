@@ -16,6 +16,7 @@ Every file below is marked by **who writes it** and **whether it is committed**.
 ## Rules
 - Edit `schema/` only. Never write ALTER/DROP there; edit the `CREATE` statement.
 - Annotations (`-- @rizome:...`, `-- @engine:...` also accepted) apply to the next statement, or inside `CREATE TABLE` to the next column.
+- `-- @rizome:assert <sql> | <message>` above a statement is a data gate: `apply` blocks until the query returns `true` on the target.
 - Changeset files are named by slug, never by number or timestamp. Order comes from the dependency graph.
 - There is no shared index/lock file. Everything else is computed from `schema/`, `changes/` and the database.
 
