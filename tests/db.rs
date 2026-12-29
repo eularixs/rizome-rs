@@ -61,6 +61,52 @@ async fn queries() {
     }
 }
 
+#[tokio::test]
+#[ignore]
+async fn client_certificates() {
+    let (Ok(url), Ok(dir)) = (std::env::var("RIZOME_TEST_TLS_URL"), std::env::var("RIZOME_TEST_TLS_DIR")) else { return };
+    let with = |mode: &str, cert: &str, key: &str| {
+        let mut u = format!("{url}?sslmode={mode}&sslrootcert={dir}/ca.crt");
+        for (name, file) in [("sslcert", cert), ("sslkey", key)] {
+            if !file.is_empty() {
+                u += &format!("&{name}={dir}/{file}");
+            }
+        }
+        u
+    };
+    let open = |u: String| async move {
+        let mut c = db::connect(&u).await.map_err(|e| e.to_string())?;
+        let dn: String = db::query_scalar("SELECT client_dn FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+            .fetch_one(&mut c).await.map_err(|e| e.to_string())?;
+        db::close(c).await;
+        Ok::<_, String>(dn)
+    };
+
+    for mode in ["prefer", "require", "verify-ca", "verify-full"] {
+        for (cert, key) in [("ec.chain.crt", "ec.key"), ("ec.chain.crt", "ec.sec1.key"), ("rsa.chain.crt", "rsa.key"), ("rsa.chain.crt", "rsa.pkcs1.key")] {
+            let got = open(with(mode, cert, key)).await;
+            println!("{mode} {cert} {key}: {got:?}");
+            assert_eq!(got, Ok("/CN=postgres".into()), "{mode} {cert} {key}");
+        }
+        for (cert, key) in [("", ""), ("wrong.crt", "wrong.key"), ("ec.crt", "ec.key"), ("ec.chain.crt", "rsa.key"),
+            ("ec.chain.crt", "ec.encrypted.key"), ("ec.chain.crt", ""), ("", "ec.key"), ("missing.crt", "ec.key")] {
+            let got = open(with(mode, cert, key)).await;
+            println!("{mode} {cert:?} {key:?}: {got:?}");
+            assert!(got.is_err(), "{mode} {cert:?} {key:?}: {got:?}");
+        }
+    }
+    for mode in ["disable", "allow"] {
+        for (cert, key) in [("ec.chain.crt", "ec.key"), ("", ""), ("missing.crt", "")] {
+            let got = open(with(mode, cert, key)).await;
+            println!("{mode} {cert:?} {key:?}: {got:?}");
+            assert!(got.unwrap_err().contains("no encryption"), "{mode} {cert:?} {key:?}");
+        }
+    }
+    let pool = db::open_pool(&with("verify-full", "ec.chain.crt", "ec.key")).await.unwrap();
+    assert_eq!(count(&pool, "pg_stat_ssl WHERE pid = pg_backend_pid() AND client_dn = '/CN=postgres'").await, 1);
+    pool.close().await;
+}
+
 /// A dbname parameter names the admin database only: builds still get their own.
 #[tokio::test]
 #[ignore]

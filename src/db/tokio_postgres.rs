@@ -22,6 +22,7 @@ use tokio_postgres::{Client, Config, NoTls};
 
 type Res<T> = Result<T, Error>;
 type BoxFuture<'e, T> = Pin<Box<dyn Future<Output = Res<T>> + Send + 'e>>;
+type UrlParts = (Config, tls::Mode, Option<String>, [Option<String>; 2]);
 
 /// What sqlx sets on every connection. pg_get_expr output depends on it.
 const SESSION: &str = "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET extra_float_digits = 2";
@@ -86,7 +87,7 @@ const DRIVER_KEYS: &[&str] = &["user", "password", "dbname", "application_name",
 
 /// Reads a URL the way sqlx does: every sslmode, unknown parameters ignored,
 /// parameters over the URL's own parts, and those over PG* variables.
-fn config(url: &str) -> Res<(Config, tls::Mode, Option<String>)> {
+fn config(url: &str) -> Res<UrlParts> {
     read_url(url, |k| std::env::var(k).ok())
 }
 
@@ -101,11 +102,12 @@ fn default_host(port: &str) -> &'static str {
         .find(|d| std::path::Path::new(d).join(format!(".s.PGSQL.{port}")).exists()).unwrap_or("localhost")
 }
 
-fn read_url(url: &str, env: impl Fn(&str) -> Option<String>) -> Res<(Config, tls::Mode, Option<String>)> {
+fn read_url(url: &str, env: impl Fn(&str) -> Option<String>) -> Res<UrlParts> {
     let bad = |e: String| Error::Other(format!("error with configuration: {e}"));
     let u = url::Url::parse(url).map_err(|e| bad(e.to_string()))?;
     let mut mode = env("PGSSLMODE");
     let mut root = env("PGSSLROOTCERT");
+    let mut client = [env("PGSSLCERT"), env("PGSSLKEY")];
     // The driver adds host and port parameters to the URL's instead of
     // replacing them, so it gets the final ones only, as parameters.
     let mut host = u.host_str().filter(|h| !h.is_empty()).map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string());
@@ -117,9 +119,8 @@ fn read_url(url: &str, env: impl Fn(&str) -> Option<String>) -> Res<(Config, tls
         match &*k {
             "sslmode" | "ssl-mode" => mode = Some(v.into_owned()),
             "sslrootcert" | "ssl-root-cert" | "ssl-ca" => root = Some(v.into_owned()),
-            "sslcert" | "ssl-cert" | "sslkey" | "ssl-key" => {
-                return Err(bad(format!("{k} (client certificates) needs rizome built with the sqlx driver")));
-            }
+            "sslcert" | "ssl-cert" => client[0] = Some(v.into_owned()),
+            "sslkey" | "ssl-key" => client[1] = Some(v.into_owned()),
             "host" => host = Some(encode(&v)),
             "hostaddr" => addr = Some(encode(&v)),
             "port" => port = Some(v.into_owned()),
@@ -165,18 +166,19 @@ fn read_url(url: &str, env: impl Fn(&str) -> Option<String>) -> Res<(Config, tls
         }
     }
     c.ssl_mode(mode.driver());
-    Ok((c, mode, root))
+    Ok((c, mode, root, client))
 }
 
 /// One connection outside any pool.
 pub async fn connect(url: &str) -> Res<PgConnection> {
-    let (cfg, mode, root) = config(url)?;
+    let (cfg, mode, root, [cert, key]) = config(url)?;
     let open = async {
         let c = if mode.driver() == tokio_postgres::config::SslMode::Disable {
             let (client, conn) = cfg.connect(NoTls).await?;
             PgConnection { client, task: tokio::spawn(async { drop(conn.await) }), stale: false }
         } else {
-            let (client, conn) = cfg.connect(tls::connector(mode, root.as_deref()).map_err(Error::Other)?).await?;
+            let tls = tls::connector(mode, root.as_deref(), cert.as_deref(), key.as_deref()).map_err(Error::Other)?;
+            let (client, conn) = cfg.connect(tls).await?;
             PgConnection { client, task: tokio::spawn(async { drop(conn.await) }), stale: false }
         };
         c.client.batch_execute(SESSION).await?;
@@ -496,17 +498,21 @@ mod tests {
 
     #[test]
     fn urls_read_like_sqlx() {
-        let (c, mode, root) = config("postgresql://u:p%40ss@ep-x.neon.tech/db?sslmode=verify-full&channel_binding=require&sslrootcert=/ca.pem&unknown=1&application_name=a+b").unwrap();
+        let (c, mode, root, _) = config("postgresql://u:p%40ss@ep-x.neon.tech/db?sslmode=verify-full&channel_binding=require&sslrootcert=/ca.pem&unknown=1&application_name=a+b").unwrap();
         assert_eq!(c.get_hosts(), [Host::Tcp("ep-x.neon.tech".into())]);
         assert_eq!((c.get_user(), c.get_password(), c.get_dbname()), (Some("u"), Some(&b"p@ss"[..]), Some("db")));
         assert_eq!(c.get_application_name(), Some("a b"));
         assert_eq!((mode, c.get_ssl_mode(), root.as_deref()), (tls::Mode::VerifyFull, SslMode::Require, Some("/ca.pem")));
 
-        let (_, mode, _) = config("postgres:///db?sslmode=disable").unwrap();
+        let (_, mode, ..) = config("postgres:///db?sslmode=disable").unwrap();
         assert_eq!(mode, tls::Mode::Disable);
 
         assert!(config("postgres://h/db?sslmode=nope").is_err());
-        assert!(config("postgres://h/db?sslcert=/c.pem").is_err());
+        let (.., client) = config("postgres://h/db?sslcert=/c.pem&ssl-key=/k+1.pem").unwrap();
+        assert_eq!(client, [Some("/c.pem".into()), Some("/k 1.pem".into())]);
+        let env = |k: &str| match k { "PGSSLCERT" => Some("/ec.pem".into()), "PGSSLKEY" => Some("/ek.pem".into()), _ => None };
+        let (.., client) = read_url("postgres://h/db?sslcert=/c.pem", env).unwrap();
+        assert_eq!(client, [Some("/c.pem".into()), Some("/ek.pem".into())]);
     }
 
     /// The hosts, addresses and ports to try for a URL.
