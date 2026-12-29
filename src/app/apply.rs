@@ -307,7 +307,8 @@ impl Project {
         // to managed tables are cloned too, so the plan (and force) removes
         // them like any other drift.
         let added: BTreeMap<&str, bool> = drift.iter().map(|dr| (dr.node.as_str(), dr.stored == "-")).collect();
-        let keep_id = |id: &str| stored.contains_key(id) || d.hashes.get(id).is_some_and(|h| !h.is_empty()) || added.get(id) == Some(&true);
+        let moved = postgres::rename_sources(&live, &d.loaded.schema.renames(), &|id| d.hashes.get(id).is_some_and(|h| !h.is_empty()));
+        let keep_id = |id: &str| stored.contains_key(id) || d.hashes.get(id).is_some_and(|h| !h.is_empty()) || added.get(id) == Some(&true) || moved.contains(id);
         let keep_live = |id: &str| {
             keep_id(id) || (id.starts_with("schema:") && live.graph.used_by(id).iter().any(|u| keep_id(u)))
         };
@@ -321,7 +322,7 @@ impl Project {
             }
         };
         drop(keep);
-        let plan = postgres::make_plan(&clone, &want, Some(&declared), &online(&d.loaded.schema)).await;
+        let plan = postgres::make_plan(&clone, &want, Some(&declared), &online(&d.loaded.schema), &d.loaded.schema.renames()).await;
         clone.drop_db().await;
         want.drop_db().await;
         let plan = plan?;

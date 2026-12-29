@@ -257,3 +257,108 @@ async fn apply() {
         t.drop_db().await;
     }
 }
+
+const POST: &str = "CREATE TABLE post (\n  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n  title text\n);\n";
+
+const ARTICLE: &str = "-- @rizome:renamed-from table:public.post\nCREATE TABLE article (\n  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n  -- @rizome:renamed-from column:public.post.title\n  headline text\n);\n";
+
+#[tokio::test]
+#[ignore]
+async fn apply_renamed_from() {
+    for major in majors() {
+        let dir = std::env::temp_dir().join(format!("rizome-rename-{major}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+                .args(args).current_dir(&dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        app::init(&app::InitOptions { dir: dir.to_string_lossy().into_owned(), ..Default::default() }).unwrap();
+        let p = app::open(&dir, false).unwrap();
+        let write = |name: &str, text: &str| {
+            let f = dir.join(name);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        };
+        let schema = |sql: &str| write("schema/tables/t.sql", &format!("-- @rizome:feature core\n{sql}"));
+        write("profiles/main.profile", "profile \"main\" {\n  revision = 1\n  features = [\"core\"]\n}\n");
+        for (ver, sql) in [("1.0.0", POST), ("1.1.0", ARTICLE)] {
+            schema(sql);
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", ver]);
+            p.create_version("main", ver).await.unwrap();
+        }
+
+        let to = p.load(p.working_tree()).await.unwrap();
+        schema(POST);
+        let base = p.load(p.working_tree()).await.unwrap();
+        let pl = p.plan_trees(&base.schema, &to.schema).await.unwrap();
+        assert!(pl.sql().contains(r#"ALTER TABLE "public"."post" RENAME TO "article""#) && pl.hazards.is_empty(), "{}", pl.sql());
+        schema(ARTICLE);
+
+        let t = temp(major).await;
+        let at = |to: &str| PlanOptions { db: t.url.clone(), desired: app::DesiredOptions { to: to.into(), ..Default::default() }, ..Default::default() };
+        let r = p.apply(at("main/1.0.0"), "test").await.unwrap();
+        assert!(r.applied, "{:?}", r.plan.errors);
+        db::raw_sql("INSERT INTO post (title) VALUES ('a'), ('b')").execute(&t.db).await.unwrap();
+        db::raw_sql("ALTER SEQUENCE post_id_seq RENAME TO custom_ids; CREATE SEQUENCE post_id_seq").execute(&t.db).await.unwrap();
+        let r = p.apply(at("main/1.1.0"), "test").await.unwrap();
+        assert!(r.applied, "{:?}", r.plan.errors);
+        let sql = &r.plan.sql;
+        assert!(!sql.contains("DROP") && !sql.contains("SEQUENCE") && r.plan.plan.as_ref().unwrap().hazards.is_empty(), "{sql}");
+        assert_eq!(count(&t.db, "post_id_seq WHERE last_value = 1 AND NOT is_called").await, 1, "unrelated sequence");
+        let next: i64 = db::query_scalar("INSERT INTO article (headline) VALUES ('c') RETURNING id").fetch_one(&t.db).await.unwrap();
+        assert_eq!(next, 3);
+        assert_eq!(count(&t.db, "article WHERE headline IS NOT NULL").await, 3);
+        let r = p.plan(at("main/1.1.0")).await.unwrap();
+        assert!(r.errors.is_empty() && r.drift.is_empty() && r.changes.is_empty() && r.plan.as_ref().unwrap().empty(), "{:?}\n{}", r.errors, r.sql);
+
+        schema(&ARTICLE.lines().filter(|l| !l.contains("renamed-from")).collect::<Vec<_>>().join("\n"));
+        let r = p.plan(at("")).await.unwrap();
+        assert!(r.errors.is_empty() && r.changes.is_empty() && r.plan.as_ref().unwrap().empty(), "annotation removed: {:?}\n{}", r.errors, r.sql);
+        schema(ARTICLE);
+        let hs = p.hashes(&t.url).await.unwrap();
+        assert!(hs.len() == 3 && hs.iter().all(|h| !h.node.contains("post")), "{hs:?}");
+
+        let (key, public) = app::keygen(&dir.join("k").to_string_lossy()).unwrap();
+        let bundle = p.bundle(&app::BundleOptions { version: "main/1.1.0".into(), key, ..Default::default() }).await.unwrap();
+        let b = app::open(&bundle, false).unwrap();
+        let unmanaged = temp(major).await;
+        db::raw_sql(POST).execute(&unmanaged.db).await.unwrap();
+        db::raw_sql("INSERT INTO post (title) VALUES ('x')").execute(&unmanaged.db).await.unwrap();
+        let o = PlanOptions { db: unmanaged.url.clone(), desired: app::DesiredOptions { bundle: bundle.to_string_lossy().into_owned(), pub_key: public, ..Default::default() }, ..Default::default() };
+        let r = b.apply(o, "test").await.unwrap();
+        assert!(r.applied, "{:?}", r.plan.errors);
+        assert_eq!(count(&unmanaged.db, "article WHERE headline = 'x'").await, 1, "{}", r.plan.sql);
+        std::fs::remove_dir_all(&dir).unwrap();
+        t.drop_db().await;
+        unmanaged.drop_db().await;
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn apply_renamed_from_unrecorded() {
+    const BEFORE: &str = "CREATE TABLE post (a int, b int, title text, PRIMARY KEY (a, b), UNIQUE (a, title));\nCREATE TABLE tag (a int, label text, UNIQUE (a, label));\n";
+    const AFTER: &str = "-- @rizome:renamed-from table:public.post\nCREATE TABLE article (a int, b int,\n  -- @rizome:renamed-from column:public.post.title\n  headline text, PRIMARY KEY (a, b), UNIQUE (a, headline));\nCREATE TABLE tag (a int,\n  -- @rizome:renamed-from column:public.tag.label\n  name text, UNIQUE (a, name));\n";
+    for major in majors() {
+        let dir = std::env::temp_dir().join(format!("rizome-unrecorded-{major}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("schema")).unwrap();
+        std::fs::write(dir.join("rizome.hcl"), format!("project \"t\" {{\n  postgres = \"{major}\"\n}}\n")).unwrap();
+        std::fs::write(dir.join("schema/t.sql"), AFTER).unwrap();
+        let t = temp(major).await;
+        db::raw_sql(BEFORE).execute(&t.db).await.unwrap();
+        db::raw_sql("ALTER TABLE post ADD COLUMN by_hand int; INSERT INTO post VALUES (1, 1, 'x', 7); INSERT INTO tag VALUES (1, 'y')").execute(&t.db).await.unwrap();
+        let r = app::open(&dir, false).unwrap().apply(PlanOptions { db: t.url.clone(), ..Default::default() }, "test").await.unwrap();
+        assert!(r.applied, "{:?}\n{}", r.plan.errors, r.plan.sql);
+        assert_eq!(count(&t.db, "article WHERE headline = 'x' AND by_hand = 7").await, 1);
+        assert_eq!(count(&t.db, "tag WHERE name = 'y'").await, 1);
+        assert_eq!(count(&t.db, "pg_constraint WHERE conrelid IN ('article'::regclass, 'tag'::regclass) AND contype IN ('p', 'u')").await, 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+        t.drop_db().await;
+    }
+}

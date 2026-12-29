@@ -141,6 +141,7 @@ pub struct Node {
     pub uses: Vec<String>,
     pub online: bool,
     pub requires: Vec<Requirement>,
+    pub renamed_from: String,
 
     /// Index of the statement that creates this node in Schema::statements.
     pub stmt: usize,
@@ -160,6 +161,7 @@ impl Node {
             uses: Vec::new(),
             online: false,
             requires: Vec::new(),
+            renamed_from: String::new(),
             stmt: 0,
         }
     }
@@ -236,6 +238,16 @@ impl Schema {
         }
         self.statements.push(st);
         Ok(())
+    }
+
+    pub fn renames(&self) -> BTreeMap<String, String> {
+        self.nodes.iter().filter(|(_, n)| !n.renamed_from.is_empty()).map(|(new, n)| {
+            let old = match n.kind {
+                Kind::Column => id(Kind::Column, &n.schema, &n.name, n.renamed_from.rsplit('.').next().unwrap_or("")),
+                _ => n.renamed_from.clone(),
+            };
+            (new.clone(), old)
+        }).collect()
     }
 
     /// Every node ID, sorted.
@@ -335,8 +347,8 @@ pub enum Target {
 static ANNOT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@(engine|rizome):([a-z-]+)\s*(.*)$").unwrap());
 static FEATURE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$").unwrap());
 
-const KNOWN_ANNOTATIONS: [&str; 4] = ["feature", "uses", "online", "requires"];
-const LATER_ANNOTATIONS: [&str; 2] = ["assert", "renamed-from"];
+const KNOWN_ANNOTATIONS: [&str; 5] = ["feature", "uses", "online", "requires", "renamed-from"];
+const LATER_ANNOTATIONS: [&str; 1] = ["assert"];
 
 fn quote(s: &str) -> String {
     format!("\"{s}\"")
@@ -374,7 +386,7 @@ pub fn parse_annotations(comments: &[Comment]) -> (Vec<Annotation>, Errors) {
         }
         if !KNOWN_ANNOTATIONS.contains(&name.as_str()) {
             errs.push(Error::new(CODE_UNKNOWN_ANNOTATION, "", c.pos.clone(),
-                format!("unknown annotation @{}:{}", &m[1], name), "use one of feature, uses, online, requires"));
+                format!("unknown annotation @{}:{}", &m[1], name), "use one of feature, uses, online, requires, renamed-from"));
             last = None;
             continue;
         }
@@ -392,7 +404,7 @@ pub fn apply(n: &mut Node, anns: &[Annotation], t: Target) -> Errors {
         errs.push(Error::new(code, &id, a.pos.clone(), msg, fix));
     };
     for a in anns {
-        if t == Target::Element && a.name != "feature" {
+        if t == Target::Element && a.name != "feature" && a.name != "renamed-from" {
             bad(a, CODE_MISPLACED_ANNOTATION, format!("@rizome:{} cannot be set on a column or constraint", a.name),
                 "move it above the CREATE statement");
             continue;
@@ -427,6 +439,21 @@ pub fn apply(n: &mut Node, anns: &[Annotation], t: Target) -> Errors {
                     bad(a, CODE_BAD_ANNOTATION, "@rizome:online takes no value".into(), "write -- @rizome:online");
                 } else {
                     n.online = true;
+                }
+            }
+            "renamed-from" => {
+                let parts: Vec<&str> = a.value.strip_prefix(&format!("{}:{}.", n.kind, n.schema)).map_or_else(Vec::new, |r| r.split('.').collect());
+                let want = if n.kind == Kind::Column { 2 } else { 1 };
+                if !matches!(n.kind, Kind::Table | Kind::Column) {
+                    bad(a, CODE_MISPLACED_ANNOTATION, "@rizome:renamed-from applies to tables and columns only".into(), "remove it");
+                } else if !n.renamed_from.is_empty() {
+                    bad(a, CODE_BAD_ANNOTATION, format!("node already has renamed-from {}", quote(&n.renamed_from)),
+                        "keep one @rizome:renamed-from per node");
+                } else if parse_id(&a.value) != Some(n.kind) || parts.len() != want || parts.contains(&"") {
+                    bad(a, CODE_BAD_ANNOTATION, format!("renamed-from {} is not the ID of a {} in schema {}", quote(&a.value), n.kind, n.schema),
+                        "write the old node ID, e.g. table:public.post or column:public.post.title");
+                } else {
+                    n.renamed_from = a.value.clone();
                 }
             }
             "requires" => match split_requirement(&a.value) {

@@ -53,6 +53,7 @@ pub fn parse_dir(fsys: &dyn Fsys, dir: &str) -> Result<Schema, ParseError> {
         }
     }
     errs.extend(check_grants(&s));
+    errs.extend(check_renames(&s));
     if !errs.is_empty() {
         return Err(ParseError::Schema(Box::new(s), errs));
     }
@@ -70,6 +71,33 @@ pub fn check_grants(s: &Schema) -> Errors {
                     format!("check the function name and argument types in {}", g.pos)));
             }
         }
+    }
+    errs
+}
+
+pub fn check_renames(s: &Schema) -> Errors {
+    let mut errs = Errors::new();
+    let mut taken: HashMap<String, String> = HashMap::new();
+    for (id, old) in s.renames() {
+        let n = &s.nodes[&id];
+        let mut bad = |msg: String, fix: &str| errs.push(Error::new(model::CODE_BAD_ANNOTATION, &id, n.pos.clone(), msg, fix));
+        if n.kind == Kind::Column {
+            let rest = n.renamed_from.strip_prefix(&format!("column:{}.", n.schema)).unwrap_or("");
+            let table = rest.split('.').next().unwrap_or("");
+            let was = s.nodes.get(&n.parent).map_or("", |t| t.renamed_from.as_str());
+            if table != n.name && was != model::id(Kind::Table, &n.schema, table, "") {
+                bad(format!("\"{}\" is in another table", n.renamed_from), "a column stays in its table, or in the table its table was renamed from");
+                continue;
+            }
+        }
+        if old == id {
+            bad("@rizome:renamed-from names the node itself".into(), "write the old node ID, or remove the annotation");
+        } else if s.nodes.contains_key(&old) {
+            bad(format!("\"{old}\" is still defined in the schema"), "remove the old definition, or the annotation");
+        } else if let Some(other) = taken.get(&old) {
+            bad(format!("\"{old}\" is already renamed to {other}"), "keep one @rizome:renamed-from per old node");
+        }
+        taken.insert(old, id.clone());
     }
     errs
 }
@@ -370,9 +398,11 @@ impl Parser<'_> {
                 }
                 code.push(t.clone());
             }
+            let mut anns = el_anns;
             for mut n in self.element(&s, &name, &code) {
                 n.pos = self.pos(&code[0]);
-                let errs = model::apply(&mut n, &el_anns, Target::Element);
+                let errs = model::apply(&mut n, &anns, Target::Element);
+                anns.retain(|a| a.name != "renamed-from");
                 self.errs.extend(errs);
                 st.nodes.push(n);
             }
@@ -999,5 +1029,51 @@ mod tests {
         assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(got, vec!["table:public.t", "column:public.t.id", "column:public.t.a", "fk:public.t.t_a_fkey",
             "constraint:public.t.t_a_key", "constraint:public.t.c"]);
+    }
+
+    fn check(src: &str) -> (Schema, Vec<String>) {
+        let mut fs = fsys::MapFs::default();
+        fs.0.insert("schema/x.sql".into(), src.as_bytes().to_vec());
+        match parse_dir(&fs, "schema") {
+            Ok(s) => (s, vec![]),
+            Err(ParseError::Schema(s, errs)) => (*s, errs.into_iter().map(|e| e.code).collect()),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn renamed_from() {
+        for old in ["column:public.post.title", "column:public.article.title"] {
+            let (s, errs) = check(&format!("-- @rizome:renamed-from table:public.post\nCREATE TABLE article (\n  id bigint PRIMARY KEY,\n  -- @rizome:renamed-from {old}\n  headline text REFERENCES other (id)\n);"));
+            assert_eq!(errs, Vec::<String>::new(), "{old}");
+            let got: Vec<(String, String)> = s.renames().into_iter().collect();
+            assert_eq!(got, [("column:public.article.headline".into(), "column:public.article.title".into()),
+                ("table:public.article".into(), "table:public.post".into())], "{old}");
+        }
+        for bad in [
+            "-- @rizome:renamed-from view:public.a\nCREATE VIEW b AS SELECT 1;",
+            "-- @rizome:renamed-from index:public.a\nCREATE INDEX b ON t (x);",
+            "-- @rizome:renamed-from function:public.a()\nCREATE FUNCTION b() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+            "CREATE TABLE t (\n  a int,\n  -- @rizome:renamed-from constraint:public.t.old\n  CONSTRAINT new CHECK (a > 0)\n);",
+        ] {
+            assert_eq!(check(bad).1, vec![model::CODE_MISPLACED_ANNOTATION], "{bad}");
+        }
+        for bad in [
+            "CREATE TABLE post (a int);\n-- @rizome:renamed-from table:public.post\nCREATE TABLE article (a int);",
+            "CREATE TABLE t (\n  a int,\n  -- @rizome:renamed-from column:public.t.a\n  b int\n);",
+            "-- @rizome:renamed-from table:public.post\nCREATE TABLE a (x int);\n-- @rizome:renamed-from table:public.post\nCREATE TABLE b (x int);",
+            "-- @rizome:renamed-from table:public.post\nCREATE TABLE article (\n  -- @rizome:renamed-from column:public.post.title\n  a int,\n  -- @rizome:renamed-from column:public.article.title\n  b int\n);",
+            "-- @rizome:renamed-from table:public.a\nCREATE TABLE a (x int);",
+            "CREATE TABLE t (\n  -- @rizome:renamed-from column:public.t.a\n  a int\n);",
+            "CREATE TABLE t (\n  -- @rizome:renamed-from column:public.u.a\n  b int\n);",
+            "-- @rizome:renamed-from table:public.a\n-- @rizome:renamed-from table:public.b\nCREATE TABLE c (x int);",
+            "-- @rizome:renamed-from\nCREATE TABLE b (id int);",
+            "-- @rizome:renamed-from column:public.a.x\nCREATE TABLE b (id int);",
+            "-- @rizome:renamed-from table:other.a\nCREATE TABLE b (id int);",
+            "-- @rizome:renamed-from table:public.a.x\nCREATE TABLE b (id int);",
+            "CREATE TABLE t (\n  -- @rizome:renamed-from column:public.t\n  b int\n);",
+        ] {
+            assert_eq!(check(bad).1, vec![model::CODE_BAD_ANNOTATION], "{bad}");
+        }
     }
 }

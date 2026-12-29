@@ -1,10 +1,10 @@
 //! Planner: moves a database from one schema to another (port of
 //! adapters/postgres/plan.go), on top of the pg-schema-diff port in crate::planner.
 
-use super::{qname, quote_ident, read_catalog, sorted_keys, Catalog, Declared, TempDB, DEFAULT_SCHEMA};
-use crate::db;
-use crate::model::{Error, Errors, Kind};
-use crate::planner;
+use super::{qname, quote_ident, read_catalog, sorted_keys, Catalog, Declared, Res, Table, TempDB, DEFAULT_SCHEMA};
+use crate::db::{self, Row};
+use crate::model::{self, Error, Errors, Kind};
+use crate::planner::{self, escape_identifier as escape};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,6 +70,8 @@ impl Plan {
     }
 }
 
+const MAX_IDENT: usize = 63;
+
 // Plan error codes.
 pub const CODE_PLAN_FAILED: &str = "PLAN_FAILED";
 pub const CODE_PLAN_INVALID: &str = "PLAN_INVALID";
@@ -87,9 +89,17 @@ fn sort_hazards(h: &mut [Hazard]) {
 /// holds the desired state. declared decides constraint folding (see
 /// read_catalog) on both sides. online lists index nodes to build
 /// CONCURRENTLY in their own steps.
-pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, online: &BTreeSet<String>) -> Result<Plan, Errors> {
+pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, online: &BTreeSet<String>, renames: &BTreeMap<String, String>) -> Result<Plan, Errors> {
     let fail = |err: String| vec![Error { code: CODE_PLAN_FAILED.into(), msg: err, fix: "report this plan failure; the schemas involved build fine on their own".into(), ..Default::default() }];
     let to_cat = read_catalog(&to.db, declared).await.map_err(|e| fail(e.to_string()))?;
+    let mut renamed = Vec::new();
+    if !renames.is_empty() {
+        let before = read_catalog(&from.db, declared).await.map_err(|e| fail(e.to_string()))?;
+        renamed = rename_statements(&from.db, &before, &to_cat, renames).await.map_err(|e| fail(e.to_string()))?;
+        for q in &renamed {
+            db::raw_sql(q).execute(&from.db).await.map_err(|e| fail(format!("{q}: {e}")))?;
+        }
+    }
     let from_cat = read_catalog(&from.db, declared).await.map_err(|e| fail(e.to_string()))?;
 
     // Pass 1 (AP-4): drop dependents of nodes whose interface changes or
@@ -122,7 +132,8 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
             _ => {}
         }
     }
-    let mut p = Plan { steps: vec![Step::default()], ..Default::default() };
+    let ran = renamed.len();
+    let mut p = Plan { steps: vec![Step { statements: renamed, ..Default::default() }], ..Default::default() };
     for id in order.iter().rev() {
         if !drop_set.get(id).copied().unwrap_or(false) {
             continue;
@@ -198,7 +209,7 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
     p.cost = cost(&p);
 
     // Validate: run the plan on the copy and compare every node with the target.
-    if let Err(e) = p.run_on(from).await {
+    if let Err(e) = p.run_on(from, ran).await {
         return Err(vec![Error { code: CODE_PLAN_INVALID.into(), msg: format!("plan fails on the scratch copy: {e}\n{}", p.sql()),
             fix: "update or drop the dependents the error names, then rizome check".into(), ..Default::default() }]);
     }
@@ -262,6 +273,133 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
     Ok(p)
 }
 
+struct Moved<'a> {
+    table: &'a Table,
+    name: &'a str,
+    columns: BTreeMap<&'a str, &'a str>,
+}
+
+fn moves<'a>(before: &'a Catalog, renames: &'a BTreeMap<String, String>, wanted: &dyn Fn(&str) -> bool) -> Vec<(&'a str, Moved<'a>)> {
+    let mut out: BTreeMap<&str, Moved> = BTreeMap::new();
+    for (new, old) in renames {
+        if let (Some(t), Some(name), true) = (before.tables.get(old), new.strip_prefix("table:"), wanted(new)) {
+            if !before.tables.contains_key(new) {
+                let name = &name[t.schema.len() + 1..];
+                out.insert(new, Moved { table: t, name, columns: BTreeMap::new() });
+            }
+        }
+    }
+    for (new, old) in renames {
+        let Some(rest) = new.strip_prefix("column:") else { continue };
+        let Some((table, column)) = rest.rsplit_once('.') else { continue };
+        let table = format!("table:{table}");
+        let Some((key, source)) = renames.get_key_value(&table).map(|(k, _)| k.as_str())
+            .and_then(|k| out.get(k).map(|m| (k, m.table)))
+            .or_else(|| before.tables.get_key_value(&table).map(|(k, t)| (k.as_str(), t)))
+        else { continue };
+        let Some(from) = old.rsplit_once('.').map(|(_, c)| c) else { continue };
+        if wanted(new) && source.columns.iter().any(|c| c.name == from) && source.columns.iter().all(|c| c.name != column) {
+            let name = &key[key.find('.').map_or(0, |i| i + 1)..];
+            out.entry(key).or_insert_with(|| Moved { table: source, name, columns: BTreeMap::new() }).columns.insert(from, column);
+        }
+    }
+    out.into_iter().collect()
+}
+
+pub fn rename_sources(live: &Catalog, renames: &BTreeMap<String, String>, wanted: &dyn Fn(&str) -> bool) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (new, m) in moves(live, renames, wanted) {
+        let renamed_table = new != m.table.id;
+        if renamed_table {
+            out.insert(m.table.id.clone());
+        }
+        out.extend(m.table.constraints.iter().map(|k| k.id.clone()));
+        for c in &m.table.columns {
+            let to = m.columns.get(c.name.as_str()).copied();
+            let name = to.unwrap_or(&c.name);
+            if (renamed_table || to.is_some()) && wanted(&model::id(Kind::Column, &m.table.schema, m.name, name)) {
+                out.insert(c.id.clone());
+            }
+        }
+    }
+    out
+}
+
+async fn rename_statements(db: &db::PgPool, before: &Catalog, to: &Catalog, renames: &BTreeMap<String, String>) -> Res<Vec<String>> {
+    let moved = moves(before, renames, &|id| to.graph.nodes.contains_key(id));
+    let quoted = |schema: &str, name: &str| format!("{}.{}", escape(schema), escape(name));
+    let (mut out, mut columns, mut constraints, mut sequences) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (key, m) in &moved {
+        let (s, old) = (&m.table.schema, &m.table.name);
+        if old != m.name {
+            out.push(format!("ALTER TABLE {} RENAME TO {}", quoted(s, old), escape(m.name)));
+        }
+        for (from, new) in &m.columns {
+            columns.push((model::id(Kind::Column, s, m.name, new),
+                format!("ALTER TABLE {} RENAME COLUMN {} TO {}", quoted(s, m.name), escape(from), escape(new))));
+        }
+        let new_name = |c: &str| m.columns.get(c).map_or_else(|| c.to_string(), |n| n.to_string());
+        let kept: BTreeSet<&str> = to.tables.get(*key).map(|t| t.constraints.iter()
+            .chain(t.columns.iter().flat_map(|c| &c.inline)).map(|k| k.name.as_str()).collect()).unwrap_or_default();
+        for r in db::query("SELECT co.conname::text, co.contype::text, ARRAY(SELECT a.attname FROM unnest(co.conkey) WITH ORDINALITY k(n, i)
+            JOIN pg_attribute a ON a.attrelid = co.conrelid AND a.attnum = k.n ORDER BY k.i)
+            FROM pg_constraint co WHERE co.conrelid = to_regclass($1) AND co.contype IN ('p', 'u', 'c', 'x', 'f')")
+            .bind(quoted(s, old)).fetch_all(db).await? {
+            let (name, typ, cols): (String, String, Vec<String>) = (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?);
+            let new_cols: Vec<String> = cols.iter().map(|c| new_name(c)).collect();
+            let (a, b) = (default_name(&typ, old, &cols), default_name(&typ, m.name, &new_cols));
+            if name == a && a != b && !kept.contains(name.as_str()) {
+                constraints.push(((a.clone(), m.name), format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", quoted(s, m.name), escape(&a), escape(&b))));
+            }
+        }
+        for r in db::query("SELECT s.relname::text, a.attname::text FROM pg_depend d
+            JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S'
+            JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+            WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'a'
+            AND d.refobjid = to_regclass($1)")
+            .bind(quoted(s, old)).fetch_all(db).await? {
+            let (name, col): (String, String) = (r.try_get(0)?, r.try_get(1)?);
+            let (a, b) = (default_name("s", old, std::slice::from_ref(&col)), default_name("s", m.name, &[new_name(&col)]));
+            if name == a && a != b {
+                sequences.push(((a.clone(), m.name), format!("ALTER SEQUENCE {} RENAME TO {}", quoted(s, &a), escape(&b))));
+            }
+        }
+    }
+    columns.sort();
+    constraints.sort();
+    sequences.sort();
+    out.extend(columns.into_iter().map(|(_, q)| q));
+    out.extend(constraints.into_iter().chain(sequences).map(|(_, q)| q));
+    Ok(out)
+}
+
+fn default_name(contype: &str, table: &str, cols: &[String]) -> String {
+    let label = match contype {
+        "p" => "pkey",
+        "u" => "key",
+        "c" => "check",
+        "x" => "excl",
+        "f" => "fkey",
+        _ => "seq",
+    };
+    let col = if contype == "p" || (contype == "c" && cols.len() != 1) { String::new() } else { cols.join("_") };
+    let room = MAX_IDENT - label.len() - 1 - usize::from(!col.is_empty());
+    let (mut n, mut m) = (table.len(), col.len());
+    while n + m > room {
+        if n > m {
+            n -= 1;
+        } else {
+            m -= 1;
+        }
+    }
+    let mut name = table[..table.floor_char_boundary(n)].to_string();
+    if !col.is_empty() {
+        name += "_";
+        name += &col[..col.floor_char_boundary(m)];
+    }
+    format!("{name}_{label}")
+}
+
 /// Names the index node of a CREATE INDEX. An unqualified index name lives
 /// in its table's schema.
 fn index_id(name: &str, table: &str) -> String {
@@ -298,8 +436,8 @@ impl Plan {
     /// Inside the transaction step, a statement that fails is retried after
     /// the others, and the order that worked becomes the plan's order:
     /// pg-schema-diff can emit a BEGIN ATOMIC function before a table its body reads.
-    async fn run_on(&mut self, db: &TempDB) -> Result<(), String> {
-        let dropped = self.dropped.len();
+    async fn run_on(&mut self, db: &TempDB, renamed: usize) -> Result<(), String> {
+        let ran = renamed + self.dropped.len();
         for (i, s) in self.steps.iter_mut().enumerate() {
             if s.online {
                 for st in &s.statements {
@@ -309,7 +447,7 @@ impl Plan {
                 }
                 continue;
             }
-            let skip = if i == 0 { dropped } else { 0 };
+            let skip = if i == 0 { ran } else { 0 };
             let mut done = s.statements[..skip].to_vec();
             let mut pending = s.statements[skip..].to_vec();
             let mut last_err = String::new();

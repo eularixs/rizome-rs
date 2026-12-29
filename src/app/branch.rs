@@ -263,7 +263,7 @@ impl Project {
         };
         let schemas = [from, to];
         let declared = declared_in(&schemas);
-        let p = postgres::make_plan(&from_db, &to_db, Some(&declared), &online(to)).await;
+        let p = postgres::make_plan(&from_db, &to_db, Some(&declared), &online(to), &to.renames()).await;
         from_db.drop_db().await;
         to_db.drop_db().await;
         p
@@ -279,6 +279,9 @@ fn plan_key(major: i32, from: &Schema, to: &Schema) -> String {
             let mut b = st.sql.clone();
             for n in &st.nodes {
                 b += &format!("\n{} online={}", n.id, n.online);
+                if !n.renamed_from.is_empty() {
+                    b += &format!(" renamed-from={}", n.renamed_from);
+                }
             }
             parts.insert(format!("{side}{}", st.pos), b.into_bytes());
         }

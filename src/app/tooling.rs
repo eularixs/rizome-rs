@@ -184,7 +184,9 @@ for every schema change.
   Edit the CREATE statement to describe the end state. Never write ALTER, DROP,
   INSERT or UPDATE in schema files; rizome plans those.
 - Annotations go in comments right above a statement (or a column inside
-  CREATE TABLE): `-- @rizome:feature <label>`, `-- @rizome:uses <node>, ...`, `-- @rizome:online`, `-- @rizome:requires <sql> | <message>`.
+  CREATE TABLE): `-- @rizome:feature <label>`, `-- @rizome:uses <node>, ...`, `-- @rizome:online`, `-- @rizome:requires <sql> | <message>`, `-- @rizome:renamed-from <old node>`.
+- When you rename a table or column, put `@rizome:renamed-from` with the old node ID
+  above it; without it the plan drops the old one and its data.
 - Functions with dynamic SQL (EXECUTE) or non-SQL languages must declare
   `@rizome:uses` for every table and column they touch.
 - Never edit files in versions/, and never edit a changeset except its intent line.

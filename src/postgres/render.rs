@@ -36,6 +36,9 @@ fn annotation_lines(n: Option<&model::Node>, indent: &str, element: bool) -> Str
     if !n.feature.is_empty() {
         b += &format!("{indent}-- @rizome:feature {}\n", n.feature);
     }
+    if !n.renamed_from.is_empty() {
+        b += &format!("{indent}-- @rizome:renamed-from {}\n", n.renamed_from);
+    }
     if element {
         return b;
     }
