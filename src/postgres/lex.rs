@@ -56,9 +56,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
         } else if c == b' ' || c == b'\t' || c == b'\r' || c == 0x0c {
             i += 1;
         } else if c == b'-' && i + 1 < n && b[i + 1] == b'-' {
-            let j = src[i..].find('\n').unwrap_or(n - i);
+            let j = src[i..].find(['\n', '\r']).unwrap_or(n - i);
             i += j;
-            emit!(TokKind::Comment, src[start + 2..i].trim_end_matches('\r').to_string(), start, start_line);
+            emit!(TokKind::Comment, src[start + 2..i].to_string(), start, start_line);
         } else if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
             let mut depth = 0i32;
             while i < n {
@@ -103,6 +103,11 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                         continue;
                     }
                     i += 1;
+                    if let Some(next) = continued(b, i).filter(|_| backslash) {
+                        line += b[i..next].iter().filter(|c| **c == b'\n').count();
+                        i = next;
+                        continue;
+                    }
                     closed = true;
                     break;
                 }
@@ -163,6 +168,25 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
         }
     }
     Ok(toks)
+}
+
+fn continued(b: &[u8], mut i: usize) -> Option<usize> {
+    let mut newline = false;
+    while i < b.len() {
+        match b[i] {
+            b'\n' | b'\r' => newline = true,
+            b' ' | b'\t' | 0x0b | 0x0c => {}
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i + 1 < b.len() && b[i + 1] != b'\n' && b[i + 1] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'\'' if newline => return Some(i + 1),
+            _ => return None,
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Returns "$tag$" if s starts with a dollar-quote opener, else "".

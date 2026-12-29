@@ -582,3 +582,42 @@ async fn publications_need_superuser() {
     std::fs::remove_dir_all(&dir).unwrap();
     t.drop_db().await;
 }
+
+const HIDDEN: [&str; 2] = [
+    "CREATE TABLE t (a int --\r); SELECT 1/0; CREATE TABLE u (b int\n);\n",
+    "CREATE TABLE t (a text DEFAULT E'a'\n'\\' '); SELECT 1/0; CREATE TABLE u (b int --'\n);\n",
+];
+
+#[tokio::test]
+#[ignore]
+async fn hidden_statements_never_run() {
+    for major in majors() {
+        let (dir, _) = project("hidden", major);
+        let t = temp(major).await;
+        for sql in HIDDEN {
+            write(&dir, sql);
+            let p = app::open_untrusted(&dir).unwrap();
+            let found = match p.plan(options(&t.url)).await {
+                Ok(r) => errors_string(&r.errors),
+                Err(e) => errors_string(&e),
+            };
+            assert!(!found.is_empty() && !found.contains("division by zero"), "{sql:?}: {found}");
+        }
+        for sql in ["CREATE TABLE t (a int --x\r\n);\r\n", "CREATE TABLE t (a text DEFAULT E'a\\''\n'b\\'');\n"] {
+            write(&dir, sql);
+            let p = app::open_untrusted(&dir).unwrap();
+            let r = p.plan(options(&t.url)).await.unwrap_or_else(|e| panic!("{sql:?}: {}", errors_string(&e)));
+            assert!(r.errors.is_empty(), "{sql:?}: {}", errors_string(&r.errors));
+        }
+
+        let mut s = rizome::model::Schema::default();
+        for st in postgres::parse_file("t.sql", "CREATE TABLE t (a int);").0 {
+            s.add(st).unwrap();
+        }
+        s.statements[0].sql += "; SELECT 1/0";
+        let found = errors_string(&postgres::build(&t.db, &s).await);
+        assert!(!found.is_empty() && !found.contains("division by zero"), "{found}");
+        t.drop_db().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -55,7 +55,7 @@ pub async fn build(db: &PgPool, s: &Schema) -> Errors {
     while !pending.is_empty() {
         let mut next = Vec::new();
         for st in &pending {
-            match db::raw_sql(&st.sql).execute(&mut *conn).await {
+            match db::unprepared(&st.sql).execute(&mut *conn).await {
                 Err(e) => {
                     failures[index(st)] = Some(e);
                     next.push(*st);
@@ -74,7 +74,7 @@ pub async fn build(db: &PgPool, s: &Schema) -> Errors {
     }
     // Privileges and row level security last: every object exists now.
     for g in &s.grants {
-        if let Err(e) = db::raw_sql(&g.sql).execute(&mut *conn).await {
+        if let Err(e) = db::unprepared(&g.sql).execute(&mut *conn).await {
             let mut e = statement_error(g, &e);
             e.node = g.grant.as_ref().unwrap().targets[0].clone();
             errs.push(e);
