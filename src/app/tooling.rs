@@ -272,11 +272,15 @@ for every schema change.
 
 ## Workflow
 
-1. Edit schema/.
-2. `rizome {c}check --json`: fix every error (each has a code, node, file:line and a fix).
-3. `rizome {c}apply --db local --json` to try it on the local database.
-4. `rizome {c}change "<why>" --json` to record the changeset, then commit.
-5. After a rebase: `rizome {c}check --json`, resolve conflicts in the files, `rizome {c}change --update`.
+1. In your own Git worktree, `rizome {c}dev up --json` gives it a local database of its own;
+   `--db local` then means that database. `rizome {c}dev down` drops it when you are done.
+2. Edit schema/.
+3. `rizome {c}check --json`: fix every error (each has a code, node, file:line and a fix).
+4. `rizome {c}apply --db local --json` to try it on the local database.
+5. `rizome {c}change "<why>" --json` to record the changeset, then commit.
+6. Before pushing: `rizome {c}check --worktrees --json`. A WORKTREE_OVERLAP or WORKTREE_DEPENDENCY
+   warning means another worktree changes the same thing; tell the person.
+7. After a rebase: `rizome {c}check --json`, resolve conflicts in the files, `rizome {c}change --update`.
 
 Read-only commands with `--json`: check, verify, show <node>, log <node>, blame <table>,
 resolve <profile>, plan --db local, render --format sql, diff <a>..<b>,
