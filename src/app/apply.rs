@@ -244,14 +244,19 @@ impl Project {
             renames.get(id).map(|old| format!("{aspect} {old}"))
         }));
         managed.extend(recorded.iter().cloned());
-        let live = postgres::read_target(&t.db, Some(&declared), Some(&managed)).await.map_err(|e| target_down(e.to_string(), ""))?;
-        let seen = if managed == recorded {
+        let mut live = postgres::read_target(&t.db, Some(&declared), Some(&managed)).await.map_err(|e| target_down(e.to_string(), ""))?;
+        let mut seen = if managed == recorded {
             None
         } else {
             Some(postgres::read_target(&t.db, Some(&declared), Some(&recorded)).await.map_err(|e| target_down(e.to_string(), ""))?)
         };
-        let seen = seen.as_ref().unwrap_or(&live);
         let ignore = self.cfg.drift_ignore();
+        let state_down = |e: Box<dyn std::error::Error + Send + Sync>| target_down(format!("read {}: {e}", postgres::STATE_SCHEMA), "");
+        let (invalid, unrecorded) = t.interrupted(&mut live, &stored).await.map_err(state_down)?;
+        if let Some(seen) = seen.as_mut() {
+            t.interrupted(seen, &stored).await.map_err(state_down)?;
+        }
+        let seen = seen.as_ref().unwrap_or(&live);
         let customs = custom_records(&d.loaded, Some(&|id: &str| d.hashes.get(id).is_some_and(|h| !h.is_empty())));
         let Customs { old: applied, live: custom_live, facts: mut custom } = self.read_customs(t, &stored, &customs).await?;
         let mut seen_hashes = postgres::live_hashes(seen);
@@ -264,6 +269,7 @@ impl Project {
                 drift.push(DriftItem { node: id.clone(), stored: "-".into(), live: hashes[id].clone() });
             }
         }
+        drift.retain(|i| !unrecorded.contains(&i.node) && !invalid.contains(&i.node));
         facts.defaults = postgres::default_grantees(&t.db).await.map_err(|e| target_down(e.to_string(), ""))?;
         facts.unmanaged = live.unmanaged.clone();
         for (id, old) in &renames {
@@ -411,7 +417,7 @@ impl Project {
             // them like any other drift.
             let added: BTreeMap<&str, bool> = drift.iter().map(|dr| (dr.node.as_str(), dr.stored == "-")).collect();
             let moved = postgres::rename_sources(&live, &d.loaded.schema.renames(), &|id| d.hashes.get(id).is_some_and(|h| !h.is_empty()));
-            let keep_id = |id: &str| stored.contains_key(id) || d.hashes.get(id).is_some_and(|h| !h.is_empty()) || added.get(id) == Some(&true) || moved.contains(id);
+            let keep_id = |id: &str| stored.contains_key(id) || d.hashes.get(id).is_some_and(|h| !h.is_empty()) || added.get(id) == Some(&true) || moved.contains(id) || unrecorded.contains(id);
             let keep_live = |id: &str| {
                 keep_id(id) || (id.starts_with("schema:") && live.graph.used_by(id).iter().any(|u| keep_id(u)))
             };
@@ -449,7 +455,11 @@ impl Project {
                         p
                     }
                 },
-                _ => with_customs(generated, run),
+                _ => {
+                    let mut p = with_customs(generated, run);
+                    p.drop_invalid(&invalid);
+                    p
+                }
             };
         }
         let sql = plan.sql();

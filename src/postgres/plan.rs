@@ -24,6 +24,14 @@ pub struct Step {
     pub hazards: Vec<String>,
 }
 
+impl Step {
+    pub(super) fn drops_invalid(&self) -> bool {
+        self.before && self.statements.len() == 1 && self.statements[0].starts_with(DROP_INVALID_INDEX)
+    }
+}
+
+pub(super) const DROP_INVALID_INDEX: &str = "DROP INDEX CONCURRENTLY IF EXISTS ";
+
 /// A named risk that needs approval (AP-3).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hazard {
@@ -60,7 +68,13 @@ impl Plan {
         let n = self.steps.len();
         for (i, s) in self.steps.iter().enumerate() {
             if s.online {
-                let why = if s.before { "new enum labels" } else { "@rizome:online" };
+                let why = if s.drops_invalid() {
+                    "invalid index of an interrupted apply"
+                } else if s.before {
+                    "new enum labels"
+                } else {
+                    "@rizome:online"
+                };
                 b += &format!("-- step {} of {n} · outside transaction ({why})\n", i + 1);
                 for st in &s.statements {
                     b += &format!("{st};\n");
@@ -98,7 +112,7 @@ pub const CODE_ENUM_IN_DOMAIN: &str = "ENUM_IN_DOMAIN";
 
 const RENAMED_ENUM_SUFFIX: &str = "_rz_old";
 
-static CREATE_INDEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+(CONCURRENTLY\s+)?(IF NOT EXISTS\s+)?("?[^\s"]+"?(\."?[^\s"]+"?)?)\s+ON\s+(?:ONLY\s+)?("?[^\s"(]+"?(\."?[^\s"(]+"?)?)"#).unwrap());
+pub(super) static CREATE_INDEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+(CONCURRENTLY\s+)?(IF NOT EXISTS\s+)?("?[^\s"]+"?(\."?[^\s"]+"?)?)\s+ON\s+(?:ONLY\s+)?("?[^\s"(]+"?(\."?[^\s"(]+"?)?)"#).unwrap());
 static TYPE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(CREATE|ALTER|DROP)\s+TYPE\s").unwrap());
 static EXT_UPDATE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*ALTER\s+EXTENSION\s+\S+\s+UPDATE").unwrap());
 static EXT_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)^(\s*CREATE\s+EXTENSION\s.*?)\s+VERSION\s+"[^"]*""#).unwrap());
@@ -619,7 +633,7 @@ pub(super) fn default_name(contype: &str, table: &str, cols: &[String]) -> Strin
 
 /// Names the index node of a CREATE INDEX. An unqualified index name lives
 /// in its table's schema.
-fn index_id(name: &str, table: &str) -> String {
+pub(super) fn index_id(name: &str, table: &str) -> String {
     let mut name = name.replace('"', "");
     if !name.contains('.') {
         let table = table.replace('"', "");
@@ -632,16 +646,20 @@ fn index_id(name: &str, table: &str) -> String {
 fn cost(p: &Plan) -> String {
     let mut parts = Vec::new();
     let online = p.steps.iter().filter(|s| s.online && !s.before).count();
-    let before = p.steps.iter().filter(|s| s.before).count();
+    let invalid = p.steps.iter().filter(|s| s.drops_invalid()).count();
+    let before = p.steps.iter().filter(|s| s.before).count() - invalid;
     if p.empty() {
         return "nothing to do".into();
     }
     if before > 0 {
         parts.push(format!("{before} enum step(s) before the transaction"));
     }
+    if invalid > 0 {
+        parts.push(format!("{invalid} invalid index(es) dropped first"));
+    }
     if online > 0 {
         parts.push(format!("1 transaction + {online} online step(s)"));
-    } else if before < p.steps.len() {
+    } else if before + invalid < p.steps.len() {
         parts.push("catalog-only · 1 transaction".to_string());
     }
     if p.hazards.iter().any(|h| h.typ == "IMPACTS_DATABASE_PERFORMANCE" && h.message.to_lowercase().contains("rewrite")) {

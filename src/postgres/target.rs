@@ -202,7 +202,9 @@ impl Session {
         let mut kept = "nothing was changed: the transaction rolled back";
         for st in p.steps.iter().filter(|s| s.before) {
             self.run_before(st, rec, declared).await?;
-            kept = "the transaction rolled back; the new enum labels added before it stay";
+            if !st.drops_invalid() {
+                kept = "the transaction rolled back; the new enum labels added before it stay";
+            }
         }
         {
             let mut tx = db::begin(&mut self.conn).await?;
@@ -290,6 +292,7 @@ pub(super) async fn write_state(tx: &mut PgConnection, cat: &mut Catalog, rec: &
     }
     for id in rec.hashes.keys() {
         if skip.contains(&id.as_str()) {
+            db::query(&format!("DELETE FROM {STATE_SCHEMA}.node_state WHERE node_id = $1")).bind(id).execute(&mut *tx).await?;
             continue;
         }
         upsert(tx, cat, rec, id).await?;

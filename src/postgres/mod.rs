@@ -14,6 +14,7 @@ mod policies;
 mod privileges;
 mod prune;
 mod publications;
+mod recover;
 mod render;
 mod scratch;
 mod target;
