@@ -45,6 +45,18 @@ fn init(dir: &Path, o: app::InitOptions) -> Project {
 
 #[tokio::test]
 #[ignore]
+async fn requirement_is_one_read_only_statement() {
+    let t = temp().await;
+    let target = postgres::open_target(&t.url).await.unwrap();
+    assert!(target.requirement("SELECT 1;").await.unwrap());
+    assert!(target.requirement("SELECT 1; COMMIT; CREATE TABLE evil (x int)").await.is_err(), "several statements ran");
+    assert_eq!(count(&t.db, "pg_class WHERE relname = 'evil'").await, 0, "a requirement wrote to the target");
+    target.close().await;
+    t.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn gates_apply_and_bundle() {
     let dir = folder("gates");
     let p = init(&dir, Default::default());
