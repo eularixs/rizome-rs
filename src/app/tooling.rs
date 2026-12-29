@@ -101,7 +101,7 @@ jobs:
       - uses: actions/checkout@v7
         with: {{ fetch-depth: 0 }}
       - name: Install rizome
-        run: go install github.com/sinascience/rizome/cmd/rizome@latest
+        run: go install github.com/eularixs/rizome/cmd/rizome@latest
       # changesets match schema/, bases match the base branch, plan validated
       # on the scratch DB (docker), plpgsql_check on every function
       - run: rizome {c}verify --against origin/${{{{ github.base_ref }}}}
@@ -124,7 +124,7 @@ schema:verify:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: ["{g}"]
   script:
-    - go install github.com/sinascience/rizome/cmd/rizome@latest
+    - go install github.com/eularixs/rizome/cmd/rizome@latest
     - rizome {c}verify --against origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME
     - rizome {c}resolve --all-profiles
     - rizome {c}pr-comment --against origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME > rizome-comment.md
