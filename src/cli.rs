@@ -1133,7 +1133,7 @@ async fn resolve(g: &G, a: &Parsed) -> i32 {
                 format!("profile {} leaves out a trigger: {}", r.profile, b.reason), "select it, or confirm the behaviour is not needed"));
         }
     }
-    o.done(Some(&rs), &problems, false, |w| {
+    o.done(Some(&(!rs.is_empty()).then_some(&rs)), &problems, false, |w| {
         for r in &rs {
             let _ = writeln!(w, "profile {} (revision {}): {} shipped, {} left out", r.profile, r.revision, r.shipped.len(), r.left_out.len());
             for id in &r.shipped {
@@ -1213,7 +1213,7 @@ fn hooks_install(g: &G, a: &Parsed) -> i32 {
     let o = g.out("hooks install");
     let p = open!(g, o);
     let files = try_app!(o, p.install_hooks(&a.str("kind")));
-    o.done(Some(&files), &vec![], false, |w| {
+    o.done(Some(&(!files.is_empty()).then_some(&files)), &vec![], false, |w| {
         for f in &files {
             let _ = writeln!(w, "wrote {f}");
         }

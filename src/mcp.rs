@@ -82,9 +82,9 @@ struct Response {
 
 #[derive(Serialize)]
 struct Content<'a> {
+    text: &'a str,
     #[serde(rename = "type")]
     kind: &'static str,
-    text: &'a str,
 }
 
 #[derive(Serialize)]

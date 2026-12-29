@@ -168,6 +168,8 @@ fn a_tool_answers_with_the_cli_json() {
     let hcl = std::fs::read_to_string(dir.join("rizome.hcl")).unwrap();
     put(&dir, "rizome.hcl", &format!("{hcl}\nscratch {{ url = \"postgres://postgres@127.0.0.1:1/x\" }}\n"));
     put(&dir, "schema/t.sql", "CREATE TABLE a (x int);\n");
+    let raw = serve(&dir, &[call(1, "resolve", "{}")]).stdout;
+    assert!(String::from_utf8_lossy(&raw).contains(r#""result":{"content":[{"text":"#));
     let replies = run(&dir, &[call(1, "resolve", "{}")]);
     let result = &replies[0]["result"];
     let cli = Command::new(RIZOME).args(["--json", "-C"]).arg(&dir).args(["resolve", "--all-profiles"]).output().unwrap();

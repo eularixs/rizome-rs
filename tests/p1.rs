@@ -233,6 +233,8 @@ async fn matrix_and_feature() {
         [("column:public.a.x", "schema/t.sql"), ("table:public.a", "schema/t.sql")]);
     let e = p.feature("nope").await.unwrap_err();
     assert_eq!((e[0].code.as_str(), e[0].fix.as_str()), (app::CODE_UNKNOWN_FEATURE, "use one of: core"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rizome")).args(["--json", "-C"]).arg(&dir).args(["resolve", "--all-profiles"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"result\": null"), "{}", String::from_utf8_lossy(&out.stdout));
     std::fs::remove_dir_all(&dir).unwrap();
     t.drop_db().await;
     other.drop_db().await;
@@ -282,5 +284,11 @@ fn ci_templates() {
     let sh = std::process::Command::new("sh").arg("-n").arg(dir.join("scripts/rizome-ci.sh")).status().unwrap();
     assert!(sh.success());
     assert_eq!(p.install_ci("gitlab", true).unwrap_err()[0].code, app::CODE_BAD_INPUT);
+    git(&dir, &["init", "-q"]);
+    let hooks = || String::from_utf8(std::process::Command::new(env!("CARGO_BIN_EXE_rizome")).args(["--json", "-C"]).arg(&dir)
+        .args(["hooks", "install", "--kind", "lefthook"]).output().unwrap().stdout).unwrap();
+    hooks();
+    let again = hooks();
+    assert!(again.contains("\"result\": null"), "{again}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
