@@ -40,12 +40,26 @@ pub fn parse_dir(fsys: &dyn Fsys, dir: &str) -> Result<Schema, ParseError> {
     let Some(mut files) = fsys::walk(fsys, dir).map_err(ParseError::Io)? else {
         return Err(ParseError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, format!("open {dir}: file does not exist"))));
     };
-    files.retain(|f| f.ends_with(".sql"));
+    files.retain(|f| f.ends_with(".sql") || f.ends_with(".custom"));
     files.sort();
     let mut s = Schema::default();
     let mut errs = Errors::new();
     for f in files {
         let src = fsys::read_string(fsys, &f).map_err(ParseError::Io)?;
+        if f.ends_with(".custom") {
+            let (nodes, ferrs) = super::parse_custom(&f, &src);
+            errs.extend(ferrs);
+            for n in nodes {
+                match s.nodes.get(&n.id) {
+                    Some(prev) => errs.push(Error::new(model::CODE_DUPLICATE_NODE, &n.id, n.pos.clone(),
+                        format!("node is already defined at {}", prev.pos), "remove one of the two definitions")),
+                    None => {
+                        s.nodes.insert(n.id.clone(), n);
+                    }
+                }
+            }
+            continue;
+        }
         let (stmts, ferrs) = parse_file(&f, &src);
         errs.extend(ferrs);
         for st in stmts {
@@ -57,6 +71,7 @@ pub fn parse_dir(fsys: &dyn Fsys, dir: &str) -> Result<Schema, ParseError> {
     adopt_matview_indexes(&mut s);
     errs.extend(check_grants(&mut s));
     errs.extend(check_partitions(&s));
+    errs.extend(super::custom::check_customs(&s));
     errs.extend(check_renames(&s));
     if !errs.is_empty() {
         return Err(ParseError::Schema(Box::new(s), errs));

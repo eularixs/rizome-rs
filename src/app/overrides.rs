@@ -3,11 +3,9 @@
 use super::*;
 use crate::db;
 use crate::model::Pos;
-use crate::postgres::{Catalog, Hazard, Managed, OverrideRun, Plan, Step};
+use crate::postgres::{Catalog, Managed, OperationRecord, OverrideRun, Plan, Step, STATEMENT_TIMEOUT};
 use crate::tree::Change;
 use std::collections::BTreeMap;
-
-const HAZARD_HAND_WRITTEN_SQL: &str = "HAND_WRITTEN_SQL";
 
 /// Whether a changeset's override block replaces the generated plan.
 #[derive(Clone, Debug, Serialize)]
@@ -23,6 +21,7 @@ pub(super) struct PendingOverride {
     pub statements: Vec<String>,
     pub want: Catalog,
     pub managed: Managed,
+    pub operation: Option<OperationRecord>,
 }
 
 /// Picks the changeset whose override covers exactly what is pending, and
@@ -90,14 +89,16 @@ pub(super) fn override_statements(c: &Changeset) -> Result<Vec<String>, Errors> 
 }
 
 /// The generated plan with its steps replaced by the override's statements.
-pub(super) fn override_plan(plan: Plan, c: &Changeset, statements: &[String]) -> Plan {
-    let mut hazards = plan.hazards;
-    hazards.push(Hazard {
-        typ: HAZARD_HAND_WRITTEN_SQL.into(),
-        message: format!("rizome compares only the schema, so data the override of {} changes or deletes is not checked", c.slug),
-    });
+pub(super) fn override_plan(plan: Plan, c: &Changeset, statements: &[String], run: &CustomRun) -> Plan {
+    let hazard = hand_hazard(format!("rizome compares only the schema, so data the override of {} changes or deletes is not checked", c.slug));
     let step = Step { statements: statements.to_vec(), hazards: vec![HAZARD_HAND_WRITTEN_SQL.into()], ..Default::default() };
-    Plan { steps: vec![step], hazards, cost: plan.cost, dropped: vec![] }
+    let mut p = Plan { steps: vec![step], hazards: plan.hazards, cost: plan.cost, dropped: vec![] };
+    add_hazards(&mut p, &[&[hazard], run.hazards.as_slice()].concat());
+    p
+}
+
+fn hand_error(c: &Changeset, errs: Errors) -> Errors {
+    if c.operation.is_some() { operation_errors(c, errs) } else { errs }
 }
 
 impl Project {
@@ -106,12 +107,23 @@ impl Project {
     pub(super) async fn verify_overrides(&self, b: &Branch) -> Result<(Vec<String>, Errors), Errors> {
         let mut verified = Vec::new();
         let mut found = Errors::new();
-        for c in b.own.iter().filter(|c| c.override_.is_some()) {
+        for c in b.own.iter().filter(|c| c.override_.is_some() || c.operation.is_some()) {
             if let Some(ch) = b.changes.iter().find(|ch| c.node(&ch.id).is_none()) {
-                found.extend(override_error(c, format!("an override must record every node the branch changes; {} is not in it", ch.id)));
+                let e = override_error(c, format!("an override must record every node the branch changes; {} is not in it", ch.id));
+                found.extend(hand_error(c, e));
                 continue;
             }
-            let statements = match override_statements(c) {
+            let statements = if let Some(o) = &c.operation {
+                let errs = operation_error(c);
+                if !errs.is_empty() {
+                    found.extend(errs);
+                    continue;
+                }
+                postgres::override_statements(&o.sql).map_err(|e| override_error(c, format!("override {e}")))
+            } else {
+                override_statements(c)
+            };
+            let statements = match statements {
                 Ok(s) => s,
                 Err(e) => {
                     found.extend(e);
@@ -119,6 +131,9 @@ impl Project {
                 }
             };
             if self.untrusted {
+                if c.operation.is_some() {
+                    found.extend(untrusted_sql(format!("the operation of {}", c.slug)));
+                }
                 continue;
             }
             let errs = self.verify_override(b, c, &statements).await?;
@@ -156,11 +171,21 @@ async fn run_on_scratch(b: &Branch, c: &Changeset, statements: &[String], want: 
     let mut conn = base.db.acquire().await.map_err(scratch_err)?;
     let mut tx = db::begin(&mut conn).await.map_err(scratch_err)?;
     let r = postgres::run_override(&mut tx, &run).await;
-    let _ = tx.rollback().await;
-    Ok(match r {
-        Ok(found) => override_errors(c, found),
+    let found = match r {
+        Ok(mut found) => {
+            if let Some(o) = c.operation.as_ref().filter(|_| found.is_empty()) {
+                if let Err(e) = postgres::verify_query(&mut tx, STATEMENT_TIMEOUT, &o.verify).await {
+                    let msg = postgres::pg_error(&e).map(|(_, m)| m).unwrap_or_else(|| e.to_string());
+                    found.push(model::Error { code: postgres::CODE_VERIFY.into(), node: o.node.clone(),
+                        msg: format!("the verify query fails on a scratch copy of the base: {msg}"), ..Default::default() });
+                }
+            }
+            override_errors(c, found)
+        }
         Err(e) => override_error(c, format!("override fails on a scratch copy of the base: {e}")),
-    })
+    };
+    let _ = tx.rollback().await;
+    Ok(hand_error(c, found))
 }
 
 #[cfg(test)]

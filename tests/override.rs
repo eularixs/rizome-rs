@@ -32,7 +32,7 @@ SET LOCAL lock_timeout = '1s';
         assert!(postgres::override_statements(bad).is_err(), "{bad:?} accepted");
     }
     assert_eq!(postgres::override_statements("SELECT 1;\ncommit").unwrap_err(),
-        "line 2: transaction control (COMMIT) is not allowed; the override runs in one transaction");
+        "line 2: transaction control (COMMIT) is not allowed; hand-written SQL runs in one transaction");
 }
 
 #[test]
@@ -161,7 +161,7 @@ async fn applies_the_override() {
     let v = serde_json::to_value(&pr).unwrap();
     assert_eq!(v["overrides"], serde_json::json!([{"changeset": "age-is-a-number", "used": true}]));
     assert_eq!(v["plan"]["steps"][0]["hazards"], serde_json::json!([HAND]));
-    assert_eq!(v["plan"]["hazards"].as_array().unwrap().last().unwrap()["message"],
+    assert_eq!(v["plan"]["hazards"].as_array().unwrap().iter().find(|h| h["type"] == HAND).unwrap()["message"],
         "rizome compares only the schema, so data the override of age-is-a-number changes or deletes is not checked");
 
     let blocked = p.apply(options(&t, &[]), "test").await.unwrap();

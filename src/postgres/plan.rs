@@ -50,6 +50,10 @@ impl Plan {
         self.steps.iter().all(|s| s.statements.is_empty())
     }
 
+    pub fn recost(&mut self) {
+        self.cost = cost(self);
+    }
+
     /// The plan as a script with step headers.
     pub fn sql(&self) -> String {
         let mut b = String::new();

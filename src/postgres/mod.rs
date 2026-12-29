@@ -4,6 +4,7 @@
 mod analyze;
 mod build;
 mod catalog;
+mod custom;
 mod lex;
 mod overrides;
 mod parse;
@@ -21,6 +22,7 @@ mod unsupported;
 pub use analyze::*;
 pub use build::*;
 pub use catalog::*;
+pub use custom::*;
 pub use overrides::*;
 pub use parse::*;
 use partitions::*;

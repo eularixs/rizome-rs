@@ -214,6 +214,14 @@ pub fn heredoc(marker: &str, text: &str) -> String {
     format!("<<{marker}\n{}\n{marker}", escape(text.trim_end_matches('\n')))
 }
 
+pub fn sql(text: &str) -> String {
+    let mut marker = "SQL".to_string();
+    while text.split('\n').any(|l| l.trim() == marker) {
+        marker.push('_');
+    }
+    heredoc(&marker, text)
+}
+
 /// Builds HCL text with aligned attributes.
 #[derive(Default)]
 pub struct Writer {

@@ -41,6 +41,11 @@ pub async fn analyze(db: &TempDB, s: &Schema) -> Result<Analysis, Errors> {
         verified = true;
         detected = cat.add_plpgsql_edges(&db.db).await.map_err(scratch)?;
     }
+    for n in s.nodes.values() {
+        if let Some(c) = &n.custom {
+            cat.graph.add(super::custom::custom_graph_node(n, c));
+        }
+    }
     let errs = cat.graph.attach(s);
     if !errs.is_empty() {
         return Err(errs);

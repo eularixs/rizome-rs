@@ -4,13 +4,25 @@
 use super::lex::{lex, TokKind, Token};
 use super::parse::split_statements;
 use super::target::{state_ddl, write_state};
-use super::{first_line, read_catalog_tx, Catalog, Declared, Managed, Record, Res, Session, STATE_SCHEMA};
+use super::{first_line, read_catalog_tx, read_only, Catalog, Declared, Managed, Record, Res, Session, STATE_SCHEMA};
 use crate::db::{self, PgConnection};
 use crate::model::{self, Errors};
 use std::collections::BTreeSet;
 
 /// An override block that cannot run or ends in another state.
 pub const CODE_OVERRIDE: &str = "OVERRIDE_INVALID";
+pub const CODE_OPERATION: &str = "OPERATION_INVALID";
+pub const CODE_VERIFY: &str = "OPERATION_VERIFY_FAILED";
+
+pub async fn verify_query(tx: &mut PgConnection, timeout: &str, query: &str) -> Result<bool, db::Error> {
+    let rows = read_only(tx, timeout, &format!("SELECT ((\n{query}\n)::boolean)::text")).await?;
+    Ok(rows.len() == 1 && rows[0] == "true")
+}
+
+pub fn words(statement: &str) -> String {
+    let toks = lex(statement).unwrap_or_default();
+    toks.iter().filter(|t| matches!(t.kind, TokKind::Ident | TokKind::Punct)).map(|t| t.val.as_str()).collect::<Vec<_>>().join(" ")
+}
 
 /// Splits hand-written SQL into single statements and refuses what cannot be
 /// part of one transaction.
@@ -25,10 +37,10 @@ pub fn override_statements(src: &str) -> Result<Vec<String>, String> {
             || (head.is("prepare") && is(1, "transaction"))
             || (head.is("set") && (is(1, "transaction") || is(1, "session") && is(2, "characteristics")))
         {
-            return Err(format!("line {}: transaction control ({}) is not allowed; the override runs in one transaction", head.line, head.val.to_uppercase()));
+            return Err(format!("line {}: transaction control ({}) is not allowed; hand-written SQL runs in one transaction", head.line, head.val.to_uppercase()));
         }
         if words.iter().any(|t| t.is("concurrently")) {
-            return Err(format!("line {}: CONCURRENTLY is not allowed; the override runs in one transaction", head.line));
+            return Err(format!("line {}: CONCURRENTLY is not allowed; hand-written SQL runs in one transaction", head.line));
         }
         out.push(src[head.start..words[words.len() - 1].end].to_string());
     }
@@ -90,8 +102,18 @@ impl Session {
         if !errs.is_empty() {
             return Ok(errs);
         }
-        let cat = read_catalog_tx(&mut tx, o.declared, Some(&rec.managed)).await?;
-        write_state(&mut tx, &cat, rec, &[]).await?;
+        if let Some(op) = &rec.operation {
+            let msg = match verify_query(&mut tx, &rec.timeout, &op.verify).await {
+                Ok(true) => None,
+                Ok(false) => Some("the verify query does not return true".to_string()),
+                Err(e) => Some(format!("the verify query fails: {e}")),
+            };
+            if let Some(msg) = msg {
+                return Ok(vec![model::Error { code: CODE_VERIFY.into(), node: op.node.clone(), msg, ..Default::default() }]);
+            }
+        }
+        let mut cat = read_catalog_tx(&mut tx, o.declared, Some(&rec.managed)).await?;
+        write_state(&mut tx, &mut cat, rec, &[]).await?;
         tx.commit().await?;
         Ok(errs)
     }

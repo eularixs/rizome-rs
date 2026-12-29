@@ -174,6 +174,9 @@ impl Project {
         for st in cat.render(&order, None, Some(&ann)) {
             files.entry(format!("schema/{}", st.file)).or_default().extend(format!("{};\n\n", st.sql).into_bytes());
         }
+        for n in v.nodes.keys().filter_map(|id| d.loaded.schema.nodes.get(id)).filter(|n| n.custom.is_some()) {
+            files.insert(format!("schema/custom/{}.custom", n.name), postgres::format_custom(n).into_bytes());
+        }
         for c in &d.loaded.changesets {
             if c.nodes.iter().any(|n| v.nodes.contains_key(&n.id)) {
                 files.insert(format!("changes/{}.change", c.slug), changeset::format(c, &format!("rizome bundle {} (copy)", v.name)).into_bytes());

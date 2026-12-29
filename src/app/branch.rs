@@ -239,13 +239,25 @@ impl Project {
                 format!("git rebase {}, resolve {}, then rizome change --update", b.reference, b.pos(&k.node))));
         }
         r.errors.extend(b.coverage());
+        r.warnings.extend(native_warnings(&b.cur.schema, &b.own, &b.changes));
+        let mut operation = None;
+        for c in b.own.iter().filter(|c| c.operation.is_some()) {
+            operation = Some(c);
+            r.errors.extend(operation_error(c));
+        }
         if !o.no_plan && !b.changes.is_empty() {
-            match self.plan_trees(&b.base.schema, &b.cur.schema).await {
-                Err(errs) => r.errors.extend(errs),
-                Ok(plan) => {
+            let planned = match operation {
+                Some(c) => c.operation.as_ref().and_then(|op| postgres::override_statements(&op.sql).ok())
+                    .map(|statements| Ok(operation_plan(c, statements))),
+                None => Some(self.plan_loaded(&b.base, &b.cur).await),
+            };
+            match planned {
+                Some(Err(errs)) => r.errors.extend(errs),
+                Some(Ok(plan)) => {
                     r.plan_sql = plan.sql();
                     r.plan = Some(plan);
                 }
+                None => {}
             }
         }
         if worktrees {
@@ -265,6 +277,15 @@ impl Project {
         let plan = self.plan_trees_uncached(major, from, to).await?;
         self.store.put(&key, &plan);
         Ok(plan)
+    }
+
+    async fn plan_loaded(&self, from: &Loaded, to: &Loaded) -> Result<Plan, Errors> {
+        let plan = self.plan_trees(&from.schema, &to.schema).await?;
+        let run = custom_steps(&custom_records(from, None), &custom_records(to, None), &to.tree.order, &Default::default());
+        if !run.errs.is_empty() {
+            return Err(run.errs);
+        }
+        Ok(with_customs(plan, run))
     }
 
     async fn plan_trees_uncached(&self, major: i32, from: &Schema, to: &Schema) -> Result<Plan, Errors> {
@@ -390,7 +411,10 @@ impl Project {
             if c.nodes.is_empty() && !o.update {
                 return Err(fail(CODE_BAD_INPUT, format!("nothing changed since {}", b.base.source.name), "edit schema/ first, then rizome check"));
             }
-            self.fill_changeset(&b, c).await?;
+            let mut failed = self.fill_changeset(&b, c).await?;
+            if !failed.is_empty() && !needs_operation(c, &failed) {
+                return Err(failed);
+            }
             let mut cmd = format!("rizome change {}", quote_arg(&c.intent));
             if !c.feature.is_empty() {
                 cmd += &format!(" --feature {}", c.feature);
@@ -399,19 +423,46 @@ impl Project {
             std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| fail(CODE_FILES, e.to_string(), ""))?;
             std::fs::write(&path, changeset::format(c, &cmd)).map_err(|e| fail(CODE_FILES, e.to_string(), ""))?;
             res.written.push(c.file.clone());
+            if !failed.is_empty() {
+                for e in &mut failed {
+                    e.fix += &format!("; or add an operation block to {} (already written), then rizome change --update", c.file);
+                }
+                return Err(failed);
+            }
         }
         Ok(res)
     }
 
     /// Regenerates everything but the hand-written fields.
-    async fn fill_changeset(&self, b: &Branch, c: &mut Changeset) -> Result<(), Errors> {
+    async fn fill_changeset(&self, b: &Branch, c: &mut Changeset) -> Result<Errors, Errors> {
         let ids: BTreeSet<String> = c.nodes.iter().map(|n| n.id.clone()).collect();
         c.rebased = if b.rebased() { format!("base taken from {}", b.base.source.name) } else { String::new() };
-        let plan = self.plan_trees(&b.base.schema, &b.cur.schema).await?;
-        c.plan = plan.sql();
-        c.cost = plan.cost.clone();
-        c.hazards = Some(plan.hazards.iter().map(|h| format!("{}: {}", h.typ, h.message)).collect());
+        let mut failed = Errors::new();
+        let mut hazards = Vec::new();
         let mut checks = vec!["plan validated on scratch DB"];
+        if let Some(mut o) = c.operation.clone() {
+            if let Some(n) = c.node(&o.node) {
+                (o.from, o.to) = (n.base.clone(), n.new.clone());
+            }
+            c.operation = Some(o);
+            let errs = operation_error(c);
+            if !errs.is_empty() {
+                return Err(errs);
+            }
+            (c.plan, c.cost) = (String::new(), "one-time operation · 1 transaction".into());
+            hazards = vec![operation_hazard(c)];
+            checks = vec!["the operation runs instead of a generated plan; rizome verify checks its end state"];
+        } else {
+            match self.plan_loaded(&b.base, &b.cur).await {
+                Ok(plan) => (c.plan, c.cost, hazards) = (plan.sql(), plan.cost, plan.hazards),
+                Err(errs) => {
+                    failed = errs;
+                    (c.plan, c.cost) = (String::new(), "no generated plan".into());
+                    checks = vec!["no generated plan"];
+                }
+            }
+        }
+        c.hazards = Some(hazards.iter().map(|h| format!("{}: {}", h.typ, h.message)).collect());
         checks.push(if b.cur.tree.verified { "plpgsql_check available" } else { "plpgsql_check unavailable (PL/pgSQL unverified)" });
         c.checks = checks.join(" · ");
         let mut req = Vec::new();
@@ -425,8 +476,13 @@ impl Project {
         c.gates = Some(gates);
         c.requires = if req.is_empty() { None } else { Some(req) };
         c.diagram = diagram(&b.base.tree, &b.cur.tree, &c.nodes);
-        Ok(())
+        Ok(failed)
     }
+}
+
+fn needs_operation(c: &Changeset, errs: &Errors) -> bool {
+    let manual = [postgres::CODE_PARTITION_CHANGE, postgres::CODE_DOMAIN_TYPE, postgres::CODE_ENUM_IN_DOMAIN];
+    c.operation.is_none() && !c.nodes.is_empty() && errs.iter().all(|e| manual.contains(&e.code.as_str()))
 }
 
 fn prefix_conflicts(b: &Branch) -> Errors {

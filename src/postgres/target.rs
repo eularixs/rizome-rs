@@ -1,8 +1,9 @@
 //! Targets: the engine state recorded in each database (schema
 //! rizome_migration), the advisory lock and the apply executor.
 
+use super::custom::add_customs;
 use super::privileges::recorded;
-use super::{first_line, open_pool, read_catalog_tx, read_target, Catalog, Declared, Managed, Plan, Res, Step, STATE_SCHEMA};
+use super::{first_line, open_pool, read_catalog_tx, read_target, Catalog, CustomRecord, Declared, Managed, Plan, Res, Step, STATE_SCHEMA};
 use crate::db::{self, PgConnection, PgPool, PoolConnection, Row};
 use crate::graph;
 use crate::state::{NodeState, TargetState};
@@ -23,6 +24,17 @@ CREATE TABLE IF NOT EXISTS {s}.node_state (
   applied_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE {s}.node_state ADD COLUMN IF NOT EXISTS managed text NOT NULL DEFAULT '';
+ALTER TABLE {s}.node_state ADD COLUMN IF NOT EXISTS custom text NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS {s}.operation (
+  changeset  text NOT NULL,
+  name       text NOT NULL,
+  node       text NOT NULL,
+  from_hash  text NOT NULL,
+  to_hash    text NOT NULL,
+  actor      text,
+  applied_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (changeset, name)
+);
 CREATE TABLE IF NOT EXISTS {s}.target (
   id         boolean PRIMARY KEY DEFAULT true CHECK (id),
   version    text,
@@ -72,10 +84,10 @@ impl Target {
             return Ok((out, ts));
         }
         for r in db::query(&format!("SELECT node_id, hash, live_hash, coalesce(version, ''), coalesce(changeset, ''), to_json(applied_at)#>>'{{}}',
-            coalesce(to_jsonb(s) ->> 'managed', '') FROM {STATE_SCHEMA}.node_state s"))
+            coalesce(to_jsonb(s) ->> 'managed', ''), coalesce(to_jsonb(s) ->> 'custom', '') FROM {STATE_SCHEMA}.node_state s"))
             .fetch_all(&self.db).await? {
             let n = NodeState { id: r.try_get(0)?, hash: r.try_get(1)?, live_hash: r.try_get(2)?, version: r.try_get(3)?, changeset: r.try_get(4)?,
-                applied_at: r.try_get(5)?, managed: r.try_get(6)? };
+                applied_at: r.try_get(5)?, managed: r.try_get(6)?, custom: r.try_get(7)? };
             out.insert(n.id.clone(), n);
         }
         if let Some(r) = db::query(&format!("SELECT coalesce(version, ''), coalesce(snapshot, '') FROM {STATE_SCHEMA}.target"))
@@ -83,6 +95,19 @@ impl Target {
             ts = TargetState { version: r.try_get(0)?, snapshot: r.try_get(1)? };
         }
         Ok((out, ts))
+    }
+
+    pub async fn operations(&self) -> Res<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        let exists: bool = db::query_scalar(&format!("SELECT to_regclass('{STATE_SCHEMA}.operation') IS NOT NULL")).fetch_one(&self.db).await?;
+        if !exists {
+            return Ok(out);
+        }
+        for r in db::query(&format!("SELECT changeset || '/' || name, to_char(applied_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM {STATE_SCHEMA}.operation"))
+            .fetch_all(&self.db).await? {
+            out.insert(r.try_get(0)?, r.try_get(1)?);
+        }
+        Ok(out)
     }
 
     /// Takes the target's advisory lock (one apply per database).
@@ -143,6 +168,19 @@ pub struct Record {
     pub from: String,
     pub plan_sql: String,
     pub managed: Managed,
+    pub custom: BTreeMap<String, CustomRecord>,
+    pub timeout: String,
+    pub operation: Option<OperationRecord>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OperationRecord {
+    pub changeset: String,
+    pub name: String,
+    pub node: String,
+    pub from: String,
+    pub to: String,
+    pub verify: String,
 }
 
 fn null_if(s: &str) -> Option<String> {
@@ -185,8 +223,8 @@ impl Session {
                 }
             }
             let pending: Vec<&str> = online.iter().map(|s| s.node.as_str()).collect();
-            let cat = read_catalog_tx(&mut tx, declared, Some(&rec.managed)).await?;
-            write_state(&mut tx, &cat, rec, &pending).await?;
+            let mut cat = read_catalog_tx(&mut tx, declared, Some(&rec.managed)).await?;
+            write_state(&mut tx, &mut cat, rec, &pending).await?;
             tx.commit().await?;
         }
         for st in online {
@@ -239,7 +277,14 @@ impl Session {
     }
 }
 
-pub(super) async fn write_state(tx: &mut PgConnection, cat: &Catalog, rec: &Record, skip: &[&str]) -> Res<()> {
+pub(super) async fn write_state(tx: &mut PgConnection, cat: &mut Catalog, rec: &Record, skip: &[&str]) -> Res<()> {
+    add_customs(tx, cat, rec).await?;
+    if let Some(o) = &rec.operation {
+        db::query(&format!("INSERT INTO {STATE_SCHEMA}.operation (changeset, name, node, from_hash, to_hash, actor)
+            VALUES ($1, $2, $3, $4, $5, $6)"))
+            .bind(&o.changeset).bind(&o.name).bind(&o.node).bind(&o.from).bind(&o.to).bind(&rec.actor)
+            .execute(&mut *tx).await?;
+    }
     for id in &rec.removed {
         db::query(&format!("DELETE FROM {STATE_SCHEMA}.node_state WHERE node_id = $1")).bind(id).execute(&mut *tx).await?;
     }
@@ -264,13 +309,17 @@ async fn upsert(q: &mut PgConnection, cat: &Catalog, rec: &Record, id: &str) -> 
     let Some(n) = cat.graph.nodes.get(id) else {
         return Err(format!("after apply, {id} is missing from the database").into());
     };
-    db::query(&format!("INSERT INTO {STATE_SCHEMA}.node_state (node_id, hash, live_hash, version, changeset, applied_at, managed)
-        VALUES ($1, $2, $3, $4, $5, now(), $6)
-        ON CONFLICT (node_id) DO UPDATE SET hash = $2, live_hash = $3, version = $4, changeset = $5, managed = $6,
+    let custom = match rec.custom.get(id) {
+        Some(r) => String::from_utf8(crate::state::go_json(r)?)?,
+        None => String::new(),
+    };
+    db::query(&format!("INSERT INTO {STATE_SCHEMA}.node_state (node_id, hash, live_hash, version, changeset, applied_at, managed, custom)
+        VALUES ($1, $2, $3, $4, $5, now(), $6, $7)
+        ON CONFLICT (node_id) DO UPDATE SET hash = $2, live_hash = $3, version = $4, changeset = $5, managed = $6, custom = $7,
           applied_at = CASE WHEN node_state.hash = $2 THEN node_state.applied_at ELSE now() END"))
         .bind(id).bind(rec.hashes.get(id).cloned().unwrap_or_default()).bind(graph::live_hash(n))
         .bind(null_if(&rec.version)).bind(rec.changeset.get(id).and_then(|c| null_if(c)))
-        .bind(recorded(&rec.managed).remove(id).unwrap_or_default())
+        .bind(recorded(&rec.managed).remove(id).unwrap_or_default()).bind(custom)
         .execute(&mut *q).await?;
     Ok(())
 }

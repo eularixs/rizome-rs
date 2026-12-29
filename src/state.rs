@@ -161,6 +161,8 @@ pub struct NodeState {
     pub applied_at: String, // RFC 3339
     #[serde(default, skip_serializing_if = "is_empty")]
     pub managed: String,
+    #[serde(skip)]
+    pub custom: String,
 }
 
 /// rizome_migration.target

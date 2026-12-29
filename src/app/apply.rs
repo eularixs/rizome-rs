@@ -4,7 +4,7 @@ use super::*;
 use crate::config;
 use crate::graph;
 use crate::model::nil_vec;
-use crate::postgres::{Catalog, OverrideRun, Plan, Record, Target};
+use crate::postgres::{Catalog, CustomRecord, OperationRecord, OverrideRun, Plan, Record, Rejected, Target, STATEMENT_TIMEOUT};
 use crate::state::{DriftItem, NodeState, TargetState};
 use crate::tree::Change;
 use std::collections::BTreeMap;
@@ -188,8 +188,12 @@ pub struct PlanResult {
     pub warnings: Errors,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub overrides: Vec<OverrideUse>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<OperationUse>,
     #[serde(skip)]
     pub(super) pending_override: Option<Arc<PendingOverride>>,
+    #[serde(skip)]
+    pub(super) customs: BTreeMap<String, CustomRecord>,
 }
 
 /// One @rizome:requires check (BD-3).
@@ -248,7 +252,11 @@ impl Project {
         };
         let seen = seen.as_ref().unwrap_or(&live);
         let ignore = self.cfg.drift_ignore();
-        let mut drift = state::drift(&stored, &postgres::live_hashes(seen), &postgres::parents(seen), &ignore);
+        let customs = custom_records(&d.loaded, Some(&|id: &str| d.hashes.get(id).is_some_and(|h| !h.is_empty())));
+        let Customs { old: applied, live: custom_live, facts: mut custom } = self.read_customs(t, &stored, &customs).await?;
+        let mut seen_hashes = postgres::live_hashes(seen);
+        seen_hashes.extend(custom_live);
+        let mut drift = state::drift(&stored, &seen_hashes, &postgres::parents(seen), &ignore);
         let hashes = postgres::live_hashes(&live);
         for id in live.policies.keys() {
             if !stored.contains_key(id) && d.hashes.get(id).is_none_or(|h| h.is_empty()) && !state::ignored(id, &ignore)
@@ -267,13 +275,17 @@ impl Project {
         let mut errors = Errors::new();
         if !o.force {
             for dr in &drift {
-                let msg = if dr.stored == "-" {
+                let mut msg = if dr.stored == "-" {
                     "added by hand to a table rizome manages".to_string()
                 } else {
                     format!("live definition {} differs from what rizome applied ({})", dr.live, dr.stored)
                 };
-                errors.push(model::Error::new(CODE_DRIFT, &dr.node, Pos::default(), msg,
-                    format!("rizome pull --db {} to turn the drift into a change, or rizome force on dev", o.db)));
+                let mut fix = format!("rizome pull --db {} to turn the drift into a change, or rizome force on dev", o.db);
+                if dr.node.starts_with("custom:") {
+                    msg = format!("its check query returns something else than what rizome recorded ({} instead of {})", dr.live, dr.stored);
+                    fix = format!("restore the object on {} (pull cannot read a custom node), or rizome force on dev", o.db);
+                }
+                errors.push(model::Error::new(CODE_DRIFT, &dr.node, Pos::default(), msg, fix));
             }
         }
 
@@ -289,7 +301,7 @@ impl Project {
             let mut ch = Change { id: id.clone(), base: base.clone(), new: h.clone(), op: "changed".into(), change: format!("hash {base} → {h}") };
             if base == "-" {
                 (ch.op, ch.change) = ("created".into(), "created".into());
-                if live.graph.nodes.contains_key(id) {
+                if live.graph.nodes.contains_key(id) || custom.exists.contains(id) {
                     (ch.op, ch.change) = ("adopted".into(), "exists, recorded from now on".into());
                 }
             }
@@ -352,50 +364,97 @@ impl Project {
             }
         }
 
-        // Plan on scratch: a copy of the target's managed objects -> desired.
-        // A kept object keeps the schema it lives in. Objects added by hand
-        // to managed tables are cloned too, so the plan (and force) removes
-        // them like any other drift.
-        let added: BTreeMap<&str, bool> = drift.iter().map(|dr| (dr.node.as_str(), dr.stored == "-")).collect();
-        let moved = postgres::rename_sources(&live, &d.loaded.schema.renames(), &|id| d.hashes.get(id).is_some_and(|h| !h.is_empty()));
-        let keep_id = |id: &str| stored.contains_key(id) || d.hashes.get(id).is_some_and(|h| !h.is_empty()) || added.get(id) == Some(&true) || moved.contains(id);
-        let keep_live = |id: &str| {
-            keep_id(id) || (id.starts_with("schema:") && live.graph.used_by(id).iter().any(|u| keep_id(u)))
-        };
-        let clone = self.clone_target(major, &live, &keep_live).await?;
-        let keep = d.keep_fn();
-        let want = match self.build(major, &d.loaded.schema, keep.as_ref().map(|k| k as &(dyn Fn(&str) -> bool + Sync))).await {
-            Ok(db) => db,
-            Err(e) => {
-                clone.drop_db().await;
-                return Err(e);
-            }
-        };
-        drop(keep);
-        let plan = postgres::make_plan(&clone, &want, Some(&declared), &online(&d.loaded.schema), &renames, &facts).await;
-        let (chosen, overrides) = choose_override(&d.loaded.changesets, &changes, o.force, self.untrusted);
-        let wanted = match chosen {
-            Some(_) => Some(postgres::read_target(&want.db, Some(&declared), Some(&managed)).await),
-            None => None,
-        };
-        clone.drop_db().await;
-        want.drop_db().await;
-        let mut plan = plan?;
+        if o.force {
+            custom.repair = drift.iter().map(|dr| dr.node.clone()).collect();
+        }
+        let mut run = custom_steps(&applied, &customs, &d.loaded.tree.order, &custom);
+        errors.append(&mut run.errs);
+        let done = t.operations().await.map_err(|e| target_down(e.to_string(), ""))?;
+        let (operation, operations, blocked) = choose_operation(&d, &OperationFacts {
+            changes: &changes, stored: &stored, done, live: &live, exists: &custom.exists, force: o.force, db: &o.db,
+        });
+        let database = if o.db == DEV_TARGET { self.dev_database.lock().unwrap().clone() } else { String::new() };
+        if !blocked.is_empty() {
+            errors.extend(blocked);
+            return Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: d, drift, bases, changes, requirements,
+                gates, plan: Some(Plan::default()), sql: String::new(), differs_from_reviewed: None, errors, warnings, overrides: vec![], operations,
+                pending_override: None, customs });
+        }
+        let operation = operation.cloned();
+        let mut overrides = Vec::new();
         let mut pending_override = None;
-        if let (Some(c), Some(wanted)) = (chosen, wanted) {
-            match override_statements(c) {
-                Err(e) => errors.extend(e),
-                Ok(statements) => {
-                    plan = override_plan(plan, c, &statements);
-                    let want = wanted.map_err(scratch_err)?;
-                    pending_override = Some(Arc::new(PendingOverride { changeset: c.clone(), statements, want, managed }));
-                }
+        let plan;
+        if let Some(c) = &operation {
+            if self.untrusted {
+                return Err(untrusted_sql(format!("the operation of {}", c.slug)));
             }
+            let op = c.operation.clone().unwrap_or_default();
+            let keep = d.keep_fn();
+            let want = self.build(major, &d.loaded.schema, keep.as_ref().map(|k| k as &(dyn Fn(&str) -> bool + Sync))).await?;
+            drop(keep);
+            let wanted = postgres::read_target(&want.db, Some(&declared), Some(&managed)).await;
+            want.drop_db().await;
+            let statements = postgres::override_statements(&op.sql)
+                .map_err(|e| fail(postgres::CODE_OPERATION, format!("operation {}: sql {e}", op.name), format!("fix sql in {}", c.file)))?;
+            let statements = [run.removes, statements, run.applies].concat();
+            let mut p = operation_plan(c, statements.clone());
+            add_hazards(&mut p, &run.hazards);
+            plan = p;
+            let record = OperationRecord { changeset: c.slug.clone(), name: op.name, node: op.node, from: op.from, to: op.to, verify: op.verify };
+            pending_override = Some(Arc::new(PendingOverride {
+                changeset: c.clone(), statements, want: wanted.map_err(scratch_err)?, managed, operation: Some(record),
+            }));
+        } else {
+            // Plan on scratch: a copy of the target's managed objects -> desired.
+            // A kept object keeps the schema it lives in. Objects added by hand
+            // to managed tables are cloned too, so the plan (and force) removes
+            // them like any other drift.
+            let added: BTreeMap<&str, bool> = drift.iter().map(|dr| (dr.node.as_str(), dr.stored == "-")).collect();
+            let moved = postgres::rename_sources(&live, &d.loaded.schema.renames(), &|id| d.hashes.get(id).is_some_and(|h| !h.is_empty()));
+            let keep_id = |id: &str| stored.contains_key(id) || d.hashes.get(id).is_some_and(|h| !h.is_empty()) || added.get(id) == Some(&true) || moved.contains(id);
+            let keep_live = |id: &str| {
+                keep_id(id) || (id.starts_with("schema:") && live.graph.used_by(id).iter().any(|u| keep_id(u)))
+            };
+            let clone = self.clone_target(major, &live, &keep_live).await?;
+            let keep = d.keep_fn();
+            let want = match self.build(major, &d.loaded.schema, keep.as_ref().map(|k| k as &(dyn Fn(&str) -> bool + Sync))).await {
+                Ok(db) => db,
+                Err(e) => {
+                    clone.drop_db().await;
+                    return Err(e);
+                }
+            };
+            drop(keep);
+            let generated = postgres::make_plan(&clone, &want, Some(&declared), &online(&d.loaded.schema), &renames, &facts).await;
+            let (chosen, uses) = choose_override(&d.loaded.changesets, &changes, o.force, self.untrusted);
+            overrides = uses;
+            let wanted = match chosen {
+                Some(_) => Some(postgres::read_target(&want.db, Some(&declared), Some(&managed)).await),
+                None => None,
+            };
+            clone.drop_db().await;
+            want.drop_db().await;
+            let generated = generated?;
+            plan = match (chosen, wanted) {
+                (Some(c), Some(wanted)) => match override_statements(c) {
+                    Err(e) => {
+                        errors.extend(e);
+                        generated
+                    }
+                    Ok(statements) => {
+                        let statements = [run.removes.clone(), statements, run.applies.clone()].concat();
+                        let p = override_plan(generated, c, &statements, &run);
+                        let want = wanted.map_err(scratch_err)?;
+                        pending_override = Some(Arc::new(PendingOverride { changeset: c.clone(), statements, want, managed, operation: None }));
+                        p
+                    }
+                },
+                _ => with_customs(generated, run),
+            };
         }
         let sql = plan.sql();
-        if !o.force {
-            errors.extend(hazard_errors(&plan, &o.allow_hazards));
-        }
+        errors.extend(hazard_errors(&plan, &o.allow_hazards).into_iter()
+            .filter(|e| !o.force || e.msg.starts_with(&format!("{HAZARD_HAND_WRITTEN_SQL}:"))));
         let mut differs_from_reviewed = None;
         if !o.reviewed.is_empty() {
             let b = std::fs::read(&o.reviewed).map_err(|e| fail(CODE_BAD_INPUT, go_io_err(&o.reviewed, &e), ""))?;
@@ -418,9 +477,8 @@ impl Project {
                 }
             }
         }
-        let database = if o.db == DEV_TARGET { self.dev_database.lock().unwrap().clone() } else { String::new() };
         Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: d, drift, bases, changes, requirements,
-            gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings, overrides, pending_override })
+            gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings, overrides, operations, pending_override, customs })
     }
 
     /// Copies the target's managed objects onto a scratch database.
@@ -529,7 +587,7 @@ impl Project {
             return Ok(res);
         }
         if let Err(e) = self.execute(t, sess, &res.plan, command).await {
-            let e = match e.downcast::<Mismatch>() {
+            let e = match e.downcast::<Rejected>() {
                 Ok(m) => {
                     res.plan.errors.extend(m.0);
                     return Ok(res);
@@ -545,11 +603,16 @@ impl Project {
 
     pub(super) async fn execute(&self, t: &Target, sess: &mut postgres::Session, pr: &PlanResult, command: &str) -> postgres::Res<()> {
         let d = &pr.desired;
+        let operation = pr.pending_override.as_ref().and_then(|p| p.operation.clone());
+        if self.untrusted && (!pr.customs.is_empty() || operation.is_some()) {
+            return Err(Box::new(Rejected(untrusted_sql("custom or operation SQL".into()))));
+        }
         let stored = t.read().await.map(|(s, _)| s).unwrap_or_default();
         let mut rec = Record {
             hashes: d.hashes.clone(), version: d.version.clone(), snapshot: d.snapshot.clone(), actor: self.author(),
             command: command.into(), from: pr.current.snapshot.clone(), plan_sql: pr.sql.clone(),
-            managed: postgres::managed_by(&d.loaded.schema), ..Default::default()
+            managed: postgres::managed_by(&d.loaded.schema), custom: pr.customs.clone(), timeout: STATEMENT_TIMEOUT.into(),
+            operation, ..Default::default()
         };
         rec.removed = stored.keys().filter(|id| d.hashes.get(*id).is_none_or(|h| h.is_empty())).cloned().collect();
         for (id, h) in &d.hashes {
@@ -561,9 +624,16 @@ impl Project {
         if let Some(p) = &pr.pending_override {
             let recorded = |id: &str| stored.contains_key(id);
             let run = OverrideRun { statements: &p.statements, declared: Some(&declared), managed: Some(&p.managed), recorded: &recorded, want: &p.want };
-            let mismatch = sess.execute_override(&run, &rec).await?;
+            let mut mismatch = sess.execute_override(&run, &rec).await?;
             if !mismatch.is_empty() {
-                return Err(Mismatch(override_errors(&p.changeset, mismatch)).into());
+                if p.operation.is_some() {
+                    mismatch = operation_errors(&p.changeset, mismatch);
+                } else {
+                    for e in mismatch.iter_mut().filter(|e| e.code == postgres::CODE_OVERRIDE) {
+                        *e = override_errors(&p.changeset, vec![e.clone()]).remove(0);
+                    }
+                }
+                return Err(Rejected(mismatch).into());
             }
             return Ok(());
         }
@@ -571,18 +641,6 @@ impl Project {
         sess.execute(&plan, &rec, Some(&declared)).await
     }
 }
-
-/// An override that ran but did not reach the desired schema.
-#[derive(Debug)]
-struct Mismatch(Errors);
-
-impl std::fmt::Display for Mismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&model::errors_string(&self.0))
-    }
-}
-
-impl std::error::Error for Mismatch {}
 
 pub(super) async fn lock_target(t: &Target) -> Result<postgres::Session, Errors> {
     t.lock().await.map_err(|e| {

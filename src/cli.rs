@@ -270,6 +270,7 @@ fn root() -> Cmd {
                 required(str_flag("db", "target name (must have allow_force = true)")),
                 str_flag("ref", "Git ref or version to reset to (default: the working tree)"),
                 str_flag("profile", "profile to ship"),
+                str_flag("allow-hazards", "approve HAND_WRITTEN_SQL (custom SQL); force allows every other hazard"),
             ]),
             cmd("hashes", "Migration hash per node on a target (for the data app)", Any, vec![required(str_flag("db", "target"))]),
             cmd("resolve [<profile>] | --all-profiles", "Shipped and left-out nodes with reasons", Max(1), vec![bool_flag("all-profiles", "resolve every profile")]),
@@ -873,6 +874,9 @@ async fn verify(g: &G, a: &Parsed) -> i32 {
         for slug in &r.overrides {
             let _ = writeln!(w, "override of {slug}: reaches the same end state on scratch");
         }
+        for slug in &r.operations {
+            let _ = writeln!(w, "operation of {slug}: reaches the same end state on scratch");
+        }
         for pr in &r.profiles {
             let _ = writeln!(w, "profile {}: {} shipped, {} left out", pr.profile, pr.shipped.len(), pr.left_out.len());
         }
@@ -997,6 +1001,10 @@ fn print_plan(w: &mut String, r: &app::PlanResult) {
             writeln!(w, "override  {}: not used ({}); the generated plan is used", u.changeset, u.reason)
         };
     }
+    for u in &r.operations {
+        let reason = if u.reason.is_empty() { String::new() } else { format!(" ({})", u.reason) };
+        let _ = writeln!(w, "operation {} of {}: {}{reason}", u.name, u.changeset, u.status);
+    }
     if let Some(plan) = &r.plan {
         let _ = writeln!(w, "\ncost: {}", plan.cost);
         for h in &plan.hazards {
@@ -1040,7 +1048,7 @@ async fn apply(mut g: G, a: &Parsed, name: &str) -> i32 {
     if name == "force" {
         opts = app::PlanOptions {
             desired: app::DesiredOptions { to: a.str("ref"), profile: a.str("profile"), ..Default::default() },
-            db: a.str("db"), force: true, ..Default::default()
+            db: a.str("db"), force: true, allow_hazards: opts.allow_hazards, ..Default::default()
         };
     }
     if let Err(code) = prepare(&mut g, &o, a, &mut opts) {

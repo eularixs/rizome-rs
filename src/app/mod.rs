@@ -3,7 +3,9 @@
 
 mod apply;
 mod branch;
+mod custom;
 mod diagram;
+mod operation;
 mod history;
 mod overrides;
 mod release;
@@ -34,6 +36,10 @@ pub use diagram::*;
 pub use history::*;
 pub use overrides::OverrideUse;
 use overrides::*;
+pub use custom::{CODE_NATIVE_FORM, CODE_NO_REMOVE};
+use custom::*;
+pub use operation::{OperationUse, CODE_OPERATION_BLOCKED, OPERATION_BLOCKED, OPERATION_DONE, OPERATION_NOT_NEEDED, OPERATION_RUN};
+use operation::*;
 pub use release::*;
 pub use targetops::*;
 pub use tooling::*;

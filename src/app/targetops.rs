@@ -103,9 +103,12 @@ impl Project {
         let d = self.resolve_desired(&o).await?;
         let declared = |id: &str| stored.contains_key(id) || d.loaded.schema.nodes.contains_key(id);
         let live = postgres::read_target(&t.db, Some(&declared), Some(&recorded_managed(&stored))).await.map_err(target_down)?;
+        let customs = self.read_customs(t, &stored, &Default::default()).await?;
+        let mut hashes = postgres::live_hashes(&live);
+        hashes.extend(customs.live);
         let mut r = StatusResult {
             target: db.into(), current: ts, nodes: stored.len(),
-            drift: state::drift(&stored, &postgres::live_hashes(&live), &postgres::parents(&live), &self.cfg.drift_ignore()),
+            drift: state::drift(&stored, &hashes, &postgres::parents(&live), &self.cfg.drift_ignore()),
             pending: vec![], changeset: None,
         };
         for id in &d.loaded.tree.order {
@@ -220,6 +223,9 @@ impl Project {
             let mut changed = BTreeSet::new();
             let mut regrant = BTreeSet::new();
             for ch in tree::diff(Some(&wt.tree), &live_l.tree) {
+                if ch.id.starts_with("custom:") {
+                    continue;
+                }
                 if !tree::only_security(wt.tree.nodes.get(&ch.id), live_l.tree.nodes.get(&ch.id)) {
                     changed.insert(ch.id.clone());
                 }

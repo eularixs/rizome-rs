@@ -27,9 +27,10 @@ pub enum Kind {
     Procedure,
     Policy,
     Publication,
+    Custom,
 }
 
-pub const KINDS: [Kind; 17] = [
+pub const KINDS: [Kind; 18] = [
     Kind::Schema,
     Kind::Extension,
     Kind::Table,
@@ -47,6 +48,7 @@ pub const KINDS: [Kind; 17] = [
     Kind::Procedure,
     Kind::Policy,
     Kind::Publication,
+    Kind::Custom,
 ];
 
 impl Kind {
@@ -69,6 +71,7 @@ impl Kind {
             Kind::Procedure => "procedure",
             Kind::Policy => "policy",
             Kind::Publication => "publication",
+            Kind::Custom => "custom",
         }
     }
 
@@ -170,6 +173,14 @@ pub struct Node {
 
     /// Index of the statement that creates this node in Schema::statements.
     pub stmt: usize,
+    pub custom: Option<Custom>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Custom {
+    pub apply: Vec<String>,
+    pub check: String,
+    pub remove: Vec<String>,
 }
 
 impl Node {
@@ -192,6 +203,7 @@ impl Node {
             partitioned: false,
             partition_of: String::new(),
             stmt: 0,
+            custom: None,
         }
     }
 }
@@ -216,7 +228,7 @@ pub struct Grant {
 
 /// Builds a node ID: kind:schema.object(.sub).
 pub fn id(k: Kind, schema: &str, name: &str, sub: &str) -> String {
-    if k == Kind::Schema || k == Kind::Publication {
+    if matches!(k, Kind::Schema | Kind::Publication | Kind::Custom) {
         return format!("{}:{name}", k.as_str());
     }
     let mut id = format!("{}:{}.{}", k.as_str(), schema, name);
@@ -228,7 +240,7 @@ pub fn id(k: Kind, schema: &str, name: &str, sub: &str) -> String {
 }
 
 static ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([a-z]+):([^.\s]+)\.([^\s]+)$").unwrap());
-static SCHEMA_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(schema|publication):[^.\s]+$").unwrap());
+static SCHEMA_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(schema|publication|custom):[^.\s]+$").unwrap());
 
 /// Validates a node ID and returns its kind.
 pub fn parse_id(id: &str) -> Option<Kind> {
