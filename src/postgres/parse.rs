@@ -219,7 +219,7 @@ pub fn parse_file(file: &str, src: &str) -> (Vec<Statement>, Errors) {
 
 /// Cuts tokens at top-level semicolons. A BEGIN ATOMIC body holds semicolons
 /// until its matching END.
-fn split_statements(toks: &[Token]) -> Vec<Vec<Token>> {
+pub(super) fn split_statements(toks: &[Token]) -> Vec<Vec<Token>> {
     let mut out = Vec::new();
     let mut cur = Vec::new();
     let mut atomic = 0i32;

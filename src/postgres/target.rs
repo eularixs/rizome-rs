@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 /// Creates the engine state on a target: applied hash per node, the current
 /// version, an audit log and a read-only hashes view for the data app.
-fn state_ddl() -> String {
+pub(super) fn state_ddl() -> String {
     let s = STATE_SCHEMA;
     format!("
 CREATE SCHEMA IF NOT EXISTS {s};
@@ -239,7 +239,7 @@ impl Session {
     }
 }
 
-async fn write_state(tx: &mut PgConnection, cat: &Catalog, rec: &Record, skip: &[&str]) -> Res<()> {
+pub(super) async fn write_state(tx: &mut PgConnection, cat: &Catalog, rec: &Record, skip: &[&str]) -> Res<()> {
     for id in &rec.removed {
         db::query(&format!("DELETE FROM {STATE_SCHEMA}.node_state WHERE node_id = $1")).bind(id).execute(&mut *tx).await?;
     }

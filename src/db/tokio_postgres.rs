@@ -412,6 +412,11 @@ pub fn query(sql: &str) -> Query<'_> {
     Query { sql, params: vec![] }
 }
 
+/// One statement, sent alone as an unnamed prepared statement.
+pub fn unprepared(sql: &str) -> Query<'_> {
+    query(sql)
+}
+
 pub struct Query<'q> {
     sql: &'q str,
     params: Vec<Param>,

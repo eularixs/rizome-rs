@@ -870,6 +870,9 @@ async fn verify(g: &G, a: &Parsed) -> i32 {
         for is in &r.functions {
             let _ = writeln!(w, "  {} {} line {}: {}", is.level, is.node, is.line, is.message);
         }
+        for slug in &r.overrides {
+            let _ = writeln!(w, "override of {slug}: reaches the same end state on scratch");
+        }
         for pr in &r.profiles {
             let _ = writeln!(w, "profile {}: {} shipped, {} left out", pr.profile, pr.shipped.len(), pr.left_out.len());
         }
@@ -986,6 +989,13 @@ fn print_plan(w: &mut String, r: &app::PlanResult) {
     if !r.changes.is_empty() {
         let _ = writeln!(w, "\nchanges ({}):", r.changes.len());
         table(w, &r.changes.iter().map(|ch| vec![ch.id.clone(), format!("{} -> {}", ch.base, ch.new), ch.op.clone()]).collect::<Vec<_>>());
+    }
+    for u in &r.overrides {
+        let _ = if u.used {
+            writeln!(w, "override  {}: used instead of the generated plan", u.changeset)
+        } else {
+            writeln!(w, "override  {}: not used ({}); the generated plan is used", u.changeset, u.reason)
+        };
     }
     if let Some(plan) = &r.plan {
         let _ = writeln!(w, "\ncost: {}", plan.cost);

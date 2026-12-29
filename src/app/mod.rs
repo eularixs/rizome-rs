@@ -5,6 +5,7 @@ mod apply;
 mod branch;
 mod diagram;
 mod history;
+mod overrides;
 mod release;
 mod targetops;
 mod tooling;
@@ -31,6 +32,8 @@ pub use apply::*;
 pub use branch::*;
 pub use diagram::*;
 pub use history::*;
+pub use overrides::OverrideUse;
+use overrides::*;
 pub use release::*;
 pub use targetops::*;
 pub use tooling::*;
@@ -81,6 +84,7 @@ pub struct Project {
     scratches: Mutex<HashMap<i32, Scratch>>,
     pub(crate) cli: bool,
     dev_database: Mutex<String>,
+    untrusted: bool,
 }
 
 /// Locates rizome.hcl in dir, dir/db or a parent of dir.
@@ -114,7 +118,7 @@ fn open_as(dir: &Path, progress: bool, untrusted: bool) -> Result<Project, Error
     let root = find(dir).map_err(|e| fail(CODE_NO_PROJECT, e, "run rizome init, or pass --project <dir>"))?;
     let cfg = config::read(&root, untrusted).map_err(|e| fail(CODE_CONFIG, e, format!("fix {}", config::FILE_NAME)))?;
     let repo = gitfs::open(&root).map_err(|e| fail(CODE_GIT, e, ""))?;
-    Ok(Project { store: Store::open(&root), dir: root, cfg, repo, progress, now: chrono::Local::now, scratches: Default::default(), cli: false, dev_database: Default::default() })
+    Ok(Project { store: Store::open(&root), dir: root, cfg, repo, progress, now: chrono::Local::now, scratches: Default::default(), cli: false, dev_database: Default::default(), untrusted })
 }
 
 pub fn scratch_err(err: impl std::fmt::Display) -> Errors {

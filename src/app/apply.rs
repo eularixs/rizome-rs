@@ -4,7 +4,7 @@ use super::*;
 use crate::config;
 use crate::graph;
 use crate::model::nil_vec;
-use crate::postgres::{Catalog, Plan, Record, Target};
+use crate::postgres::{Catalog, OverrideRun, Plan, Record, Target};
 use crate::state::{DriftItem, NodeState, TargetState};
 use crate::tree::Change;
 use std::collections::BTreeMap;
@@ -186,6 +186,10 @@ pub struct PlanResult {
     pub errors: Errors,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Errors,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<OverrideUse>,
+    #[serde(skip)]
+    pub(super) pending_override: Option<Arc<PendingOverride>>,
 }
 
 /// One @rizome:requires check (BD-3).
@@ -369,9 +373,25 @@ impl Project {
         };
         drop(keep);
         let plan = postgres::make_plan(&clone, &want, Some(&declared), &online(&d.loaded.schema), &renames, &facts).await;
+        let (chosen, overrides) = choose_override(&d.loaded.changesets, &changes, o.force, self.untrusted);
+        let wanted = match chosen {
+            Some(_) => Some(postgres::read_target(&want.db, Some(&declared), Some(&managed)).await),
+            None => None,
+        };
         clone.drop_db().await;
         want.drop_db().await;
-        let plan = plan?;
+        let mut plan = plan?;
+        let mut pending_override = None;
+        if let (Some(c), Some(wanted)) = (chosen, wanted) {
+            match override_statements(c) {
+                Err(e) => errors.extend(e),
+                Ok(statements) => {
+                    plan = override_plan(plan, c, &statements);
+                    let want = wanted.map_err(scratch_err)?;
+                    pending_override = Some(Arc::new(PendingOverride { changeset: c.clone(), statements, want, managed }));
+                }
+            }
+        }
         let sql = plan.sql();
         if !o.force {
             errors.extend(hazard_errors(&plan, &o.allow_hazards));
@@ -400,7 +420,7 @@ impl Project {
         }
         let database = if o.db == DEV_TARGET { self.dev_database.lock().unwrap().clone() } else { String::new() };
         Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: d, drift, bases, changes, requirements,
-            gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings })
+            gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings, overrides, pending_override })
     }
 
     /// Copies the target's managed objects onto a scratch database.
@@ -509,6 +529,13 @@ impl Project {
             return Ok(res);
         }
         if let Err(e) = self.execute(t, sess, &res.plan, command).await {
+            let e = match e.downcast::<Mismatch>() {
+                Ok(m) => {
+                    res.plan.errors.extend(m.0);
+                    return Ok(res);
+                }
+                Err(e) => e,
+            };
             res.plan.errors.push(model::Error::new(CODE_APPLY_FAILED, "", Pos::default(), e.to_string(), "fix the cause, then rizome apply again"));
             return Ok(res);
         }
@@ -531,10 +558,31 @@ impl Project {
             }
         }
         let declared = |id: &str| stored.contains_key(id) || d.loaded.schema.nodes.contains_key(id);
+        if let Some(p) = &pr.pending_override {
+            let recorded = |id: &str| stored.contains_key(id);
+            let run = OverrideRun { statements: &p.statements, declared: Some(&declared), managed: Some(&p.managed), recorded: &recorded, want: &p.want };
+            let mismatch = sess.execute_override(&run, &rec).await?;
+            if !mismatch.is_empty() {
+                return Err(Mismatch(override_errors(&p.changeset, mismatch)).into());
+            }
+            return Ok(());
+        }
         let plan = pr.plan.clone().unwrap_or_default();
         sess.execute(&plan, &rec, Some(&declared)).await
     }
 }
+
+/// An override that ran but did not reach the desired schema.
+#[derive(Debug)]
+struct Mismatch(Errors);
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&model::errors_string(&self.0))
+    }
+}
+
+impl std::error::Error for Mismatch {}
 
 pub(super) async fn lock_target(t: &Target) -> Result<postgres::Session, Errors> {
     t.lock().await.map_err(|e| {

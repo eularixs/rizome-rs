@@ -45,6 +45,11 @@ pub fn pg_error(err: &Error) -> Option<(String, String)> {
     }
 }
 
+/// One statement, sent alone as an unnamed prepared statement.
+pub fn unprepared(sql: &str) -> sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments> {
+    sqlx::query(sql).persistent(false)
+}
+
 /// sqlx::raw_sql with a boxed, Send execute. sqlx's own is a generic async fn,
 /// and rustc cannot prove futures awaiting it are Send ("implementation of
 /// Executor is not general enough"), which would rule out tokio::spawn.

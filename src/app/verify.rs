@@ -15,6 +15,8 @@ pub struct VerifyResult {
     pub functions: Vec<FunctionIssue>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<Resolution>,
+    #[serde(rename = "overrides_verified", skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Errors,
 }
@@ -27,6 +29,8 @@ impl Project {
         let chk = self.check(&CheckOptions { reference: reference.into(), no_plan: false }).await?;
         let mut errors = chk.errors.clone();
         let b = self.load_branch(reference).await?;
+        let (overrides, mismatches) = self.verify_overrides(&b).await?;
+        errors.extend(mismatches);
         let functions = self.check_functions(&b.cur).await?;
         for is in functions.iter().filter(|is| is.level == "error") {
             let pos = b.pos(&is.node);
@@ -44,7 +48,7 @@ impl Project {
             }
         }
         errors.extend(revision_errors(&b));
-        Ok(VerifyResult { check: chk, functions, profiles, errors })
+        Ok(VerifyResult { check: chk, functions, profiles, overrides, errors })
     }
 
     /// Builds the tree on scratch and runs plpgsql_check (FN-4).
