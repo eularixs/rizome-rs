@@ -540,7 +540,7 @@ impl Parser<'_> {
             for mut n in self.element(&s, &name, &code) {
                 n.pos = self.pos(&code[0]);
                 let errs = model::apply(&mut n, &anns, Target::Element);
-                anns.retain(|a| a.name != "renamed-from");
+                anns.retain(|a| a.name != "renamed-from" && a.name != "expand");
                 self.errs.extend(errs);
                 st.nodes.push(n);
             }

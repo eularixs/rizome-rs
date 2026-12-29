@@ -239,6 +239,7 @@ impl Project {
                 format!("git rebase {}, resolve {}, then rizome change --update", b.reference, b.pos(&k.node))));
         }
         r.errors.extend(b.coverage());
+        r.errors.extend(self.check_expand(&b.cur).await);
         r.warnings.extend(native_warnings(&b.cur.schema, &b.own, &b.changes));
         let mut operation = None;
         for c in b.own.iter().filter(|c| c.operation.is_some()) {

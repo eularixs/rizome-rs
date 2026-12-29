@@ -67,6 +67,11 @@ impl J {
     }
 }
 
+pub fn marshal<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_default().replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
+}
+
 fn write_str(out: &mut String, s: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');

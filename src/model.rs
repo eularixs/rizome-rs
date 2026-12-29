@@ -167,6 +167,7 @@ pub struct Node {
     pub requires: Vec<Requirement>,
     pub gates: Vec<Requirement>,
     pub renamed_from: String,
+    pub expand: Option<Expand>,
     pub roles: Vec<String>,
     pub partitioned: bool,
     pub partition_of: String,
@@ -174,6 +175,12 @@ pub struct Node {
     /// Index of the statement that creates this node in Schema::statements.
     pub stmt: usize,
     pub custom: Option<Custom>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Expand {
+    pub from: String,
+    pub using: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -199,6 +206,7 @@ impl Node {
             requires: Vec::new(),
             gates: Vec::new(),
             renamed_from: String::new(),
+            expand: None,
             roles: Vec::new(),
             partitioned: false,
             partition_of: String::new(),
@@ -389,7 +397,9 @@ pub enum Target {
 static ANNOT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@(engine|rizome):([a-z-]+)\s*(.*)$").unwrap());
 static FEATURE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$").unwrap());
 
-const KNOWN_ANNOTATIONS: [&str; 6] = ["feature", "uses", "online", "requires", "assert", "renamed-from"];
+static EXPAND_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^from[\t\n\f\r ]+(.+?)(?:[\t\n\f\r ]+using[\t\n\f\r ]+(.+))?$").unwrap());
+
+const KNOWN_ANNOTATIONS: [&str; 7] = ["feature", "uses", "online", "requires", "assert", "renamed-from", "expand"];
 
 fn quote(s: &str) -> String {
     format!("\"{s}\"")
@@ -421,7 +431,7 @@ pub fn parse_annotations(comments: &[Comment]) -> (Vec<Annotation>, Errors) {
         let value = m[3].trim().to_string();
         if !KNOWN_ANNOTATIONS.contains(&name.as_str()) {
             errs.push(Error::new(CODE_UNKNOWN_ANNOTATION, "", c.pos.clone(),
-                format!("unknown annotation @{}:{}", &m[1], name), "use one of feature, uses, online, requires, assert, renamed-from"));
+                format!("unknown annotation @{}:{}", &m[1], name), "use one of feature, uses, online, requires, assert, renamed-from, expand"));
             last = None;
             continue;
         }
@@ -439,7 +449,7 @@ pub fn apply(n: &mut Node, anns: &[Annotation], t: Target) -> Errors {
         errs.push(Error::new(code, &id, a.pos.clone(), msg, fix));
     };
     for a in anns {
-        if t == Target::Element && a.name != "feature" && a.name != "renamed-from" {
+        if t == Target::Element && a.name != "feature" && a.name != "renamed-from" && a.name != "expand" {
             bad(a, CODE_MISPLACED_ANNOTATION, format!("@rizome:{} cannot be set on a column or constraint", a.name),
                 "move it above the CREATE statement");
             continue;
@@ -489,6 +499,19 @@ pub fn apply(n: &mut Node, anns: &[Annotation], t: Target) -> Errors {
                         "write the old node ID, e.g. table:public.post or column:public.post.title");
                 } else {
                     n.renamed_from = a.value.clone();
+                }
+            }
+            "expand" => {
+                let m = EXPAND_RE.captures(&a.value);
+                if n.kind != Kind::Column {
+                    bad(a, CODE_MISPLACED_ANNOTATION, "@rizome:expand applies to columns only".into(), "move it above the column");
+                } else if n.expand.is_some() {
+                    bad(a, CODE_BAD_ANNOTATION, "node already has @rizome:expand".into(), "keep one @rizome:expand per column");
+                } else if let Some(m) = m {
+                    n.expand = Some(Expand { from: m[1].to_string(), using: m.get(2).map_or(String::new(), |u| u.as_str().to_string()) });
+                } else {
+                    bad(a, CODE_BAD_ANNOTATION, format!("expand {} does not say what it expands from", quote(&a.value)),
+                        "write -- @rizome:expand from <type> [using <expression>]");
                 }
             }
             "requires" => match split_requirement(&a.value) {

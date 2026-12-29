@@ -21,7 +21,10 @@ mod triggers;
 mod worktrees;
 mod dev;
 mod product;
+mod expand;
 
+pub use expand::ExpandInfo;
+use expand::*;
 pub(crate) use product::*;
 pub use dev::*;
 pub use worktrees::*;

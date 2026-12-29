@@ -936,6 +936,7 @@ fn plan_options(a: &Parsed) -> app::PlanOptions {
         reviewed: a.str("plan"),
         force: false,
         approve: a.bool("approve"),
+        ..Default::default()
     }
 }
 
@@ -1010,7 +1011,7 @@ fn print_plan(w: &mut String, r: &app::PlanResult) {
         for h in &plan.hazards {
             let _ = writeln!(w, "  ! {}: {}", h.typ, h.message);
         }
-        if plan.empty() {
+        if plan.empty() && r.expand.is_empty() {
             *w += "\nnothing to do\n";
         } else {
             let _ = write!(w, "\n{}", r.sql);

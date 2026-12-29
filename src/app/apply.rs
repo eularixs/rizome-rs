@@ -51,7 +51,7 @@ impl Desired {
         self.keep.as_ref().is_none_or(|k| k.contains(id))
     }
 
-    fn keep_fn(&self) -> Option<impl Fn(&str) -> bool + '_> {
+    pub(super) fn keep_fn(&self) -> Option<impl Fn(&str) -> bool + '_> {
         self.keep.as_ref().map(|k| move |id: &str| k.contains(id))
     }
 }
@@ -157,6 +157,7 @@ pub struct PlanOptions {
     pub reviewed: String,           // a plan JSON written by rizome plan --out
     pub force: bool,                // rizome force: ignore drift and bases, allow every hazard
     pub approve: bool,              // targets with require_approval
+    pub skip_backfill: bool,
 }
 
 /// rizome plan (and the first half of apply).
@@ -190,6 +191,8 @@ pub struct PlanResult {
     pub overrides: Vec<OverrideUse>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub operations: Vec<OperationUse>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub expand: Vec<ExpandInfo>,
     #[serde(skip)]
     pub(super) pending_override: Option<Arc<PendingOverride>>,
     #[serde(skip)]
@@ -278,7 +281,17 @@ impl Project {
             }
         }
         facts.publications = live.publications.clone();
+        let open = t.expands().await.map_err(state_down)?;
+        if let Some(row) = open.first().filter(|_| self.untrusted) {
+            return Err(untrusted_sql(format!("the recorded expand/contract statements of {}", row.spec.column)));
+        }
         let mut errors = Errors::new();
+        if o.force {
+            if let Some(row) = open.first() {
+                errors.push(expand_error(postgres::CODE_EXPAND_IN_PROGRESS, &row.spec.column, "force cannot run while an expand/contract change is open",
+                    "rizome apply --phase contract, or rizome apply --abort"));
+            }
+        }
         if !o.force {
             for dr in &drift {
                 let mut msg = if dr.stored == "-" {
@@ -384,12 +397,13 @@ impl Project {
             errors.extend(blocked);
             return Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: d, drift, bases, changes, requirements,
                 gates, plan: Some(Plan::default()), sql: String::new(), differs_from_reviewed: None, errors, warnings, overrides: vec![], operations,
-                pending_override: None, customs });
+                expand: vec![], pending_override: None, customs });
         }
         let operation = operation.cloned();
         let mut overrides = Vec::new();
         let mut pending_override = None;
-        let plan;
+        let mut jobs = Vec::new();
+        let mut plan;
         if let Some(c) = &operation {
             if self.untrusted {
                 return Err(untrusted_sql(format!("the operation of {}", c.slug)));
@@ -431,38 +445,65 @@ impl Project {
                 }
             };
             drop(keep);
-            let generated = postgres::make_plan(&clone, &want, Some(&declared), &online(&d.loaded.schema), &renames, &facts).await;
-            let (chosen, uses) = choose_override(&d.loaded.changesets, &changes, o.force, self.untrusted);
-            overrides = uses;
-            let wanted = match chosen {
-                Some(_) => Some(postgres::read_target(&want.db, Some(&declared), Some(&managed)).await),
-                None => None,
-            };
-            clone.drop_db().await;
-            want.drop_db().await;
-            let generated = generated?;
-            plan = match (chosen, wanted) {
-                (Some(c), Some(wanted)) => match override_statements(c) {
-                    Err(e) => {
-                        errors.extend(e);
-                        generated
-                    }
-                    Ok(statements) => {
-                        let statements = [run.removes.clone(), statements, run.applies.clone()].concat();
-                        let p = override_plan(generated, c, &statements, &run);
-                        let want = wanted.map_err(scratch_err)?;
-                        pending_override = Some(Arc::new(PendingOverride { changeset: c.clone(), statements, want, managed, operation: None }));
-                        p
-                    }
-                },
-                _ => {
-                    let mut p = with_customs(generated, run);
-                    p.drop_invalid(&invalid);
-                    p
+            let expanded = self.plan_expand(ExpandPlan { d: &d, changes: &changes, open: &open, skip_backfill: o.skip_backfill, t, major,
+                live: &live, clone: &clone, want: &want, declared: &declared, renames: &renames }).await;
+            let (planned, refused) = match expanded {
+                Ok(expanded) => expanded,
+                Err(e) => {
+                    clone.drop_db().await;
+                    want.drop_db().await;
+                    return Err(e);
                 }
             };
+            jobs = planned;
+            if refused.is_empty() {
+                let generated = postgres::make_plan(&clone, &want, Some(&declared), &online(&d.loaded.schema), &renames, &facts).await;
+                let (chosen, uses) = choose_override(&d.loaded.changesets, &changes, o.force, self.untrusted);
+                overrides = uses;
+                let wanted = match chosen {
+                    Some(_) => Some(postgres::read_target(&want.db, Some(&declared), Some(&managed)).await),
+                    None => None,
+                };
+                clone.drop_db().await;
+                want.drop_db().await;
+                let generated = generated?;
+                plan = match jobs.first() {
+                    Some(job) if chosen.is_some() || !run.removes.is_empty() || !run.applies.is_empty() => {
+                        errors.push(expand_error(postgres::CODE_EXPAND_REFUSED, job.column(),
+                            "an override or a custom node changes in the same apply", "apply the other changes first"));
+                        jobs.clear();
+                        Plan::default()
+                    }
+                    _ => match (chosen, wanted) {
+                        (Some(c), Some(wanted)) => match override_statements(c) {
+                            Err(e) => {
+                                errors.extend(e);
+                                generated
+                            }
+                            Ok(statements) => {
+                                let statements = [run.removes.clone(), statements, run.applies.clone()].concat();
+                                let p = override_plan(generated, c, &statements, &run);
+                                let want = wanted.map_err(scratch_err)?;
+                                pending_override = Some(Arc::new(PendingOverride { changeset: c.clone(), statements, want, managed, operation: None }));
+                                p
+                            }
+                        },
+                        _ => {
+                            let mut p = with_customs(generated, run);
+                            p.drop_invalid(&invalid);
+                            p
+                        }
+                    },
+                };
+            } else {
+                clone.drop_db().await;
+                want.drop_db().await;
+                errors.extend(refused);
+                plan = Plan::default();
+            }
         }
-        let sql = plan.sql();
+        let mut sql = plan.sql();
+        let expand = add_expand(&jobs, &mut plan, &mut sql);
         errors.extend(hazard_errors(&plan, &o.allow_hazards).into_iter()
             .filter(|e| !o.force || e.msg.starts_with(&format!("{HAZARD_HAND_WRITTEN_SQL}:"))));
         let mut differs_from_reviewed = None;
@@ -488,7 +529,7 @@ impl Project {
             }
         }
         Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: d, drift, bases, changes, requirements,
-            gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings, overrides, operations, pending_override, customs })
+            gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings, overrides, operations, expand, pending_override, customs })
     }
 
     /// Copies the target's managed objects onto a scratch database.
@@ -616,6 +657,9 @@ impl Project {
         let operation = pr.pending_override.as_ref().and_then(|p| p.operation.clone());
         if self.untrusted && (!pr.customs.is_empty() || operation.is_some()) {
             return Err(Box::new(Rejected(untrusted_sql("custom or operation SQL".into()))));
+        }
+        if !pr.expand.is_empty() {
+            return Err("expand/contract cannot run yet in this engine".into());
         }
         let stored = t.read().await.map(|(s, _)| s).unwrap_or_default();
         let mut rec = Record {

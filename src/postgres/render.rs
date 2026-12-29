@@ -39,6 +39,10 @@ fn annotation_lines(n: Option<&model::Node>, indent: &str, element: bool) -> Str
     if !n.renamed_from.is_empty() {
         b += &format!("{indent}-- @rizome:renamed-from {}\n", n.renamed_from);
     }
+    if let Some(x) = &n.expand {
+        let using = if x.using.is_empty() { String::new() } else { format!(" using {}", x.using) };
+        b += &format!("{indent}-- @rizome:expand from {}{using}\n", x.from);
+    }
     if element {
         return b;
     }
@@ -107,7 +111,7 @@ impl Catalog {
         out
     }
 
-    fn render_node(&self, id: &str, keep: &dyn Fn(&str) -> bool, ann: Annotations) -> Option<Stmt> {
+    pub(super) fn render_node(&self, id: &str, keep: &dyn Fn(&str) -> bool, ann: Annotations) -> Option<Stmt> {
         let get = |id: &str| ann.and_then(|a| a(id));
         let head = annotation_lines(get(id).as_ref(), "", false);
         let one = |k: Kind, sql: String, file: String| Some(Stmt {
