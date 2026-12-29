@@ -1,5 +1,3 @@
-//! @rizome:assert data gates: queries that must return true on the target.
-
 use super::*;
 use crate::db::{self, PgPool, Row};
 use crate::model::Kind;
@@ -8,7 +6,6 @@ use crate::tree::{Change, TreeNode};
 
 pub const CODE_GATE: &str = "GATE_FAILED";
 
-/// One @rizome:assert of a changed node.
 #[derive(Clone, Debug, Serialize)]
 pub struct Gate {
     pub node: String,
@@ -70,8 +67,6 @@ fn gate_error(e: db::Error) -> String {
     db::pg_error(&e).map(|(_, message)| message).unwrap_or_else(|| e.to_string())
 }
 
-/// The query is wrapped as a scalar subquery and sent with the extended
-/// protocol: it can only be one SELECT, which cannot end the transaction.
 async fn gate_passes(db: &PgPool, query: &str, timeout: &str) -> Result<bool, String> {
     let mut conn = db.acquire().await.map_err(gate_error)?;
     let mut tx = db::begin(&mut conn).await.map_err(gate_error)?;

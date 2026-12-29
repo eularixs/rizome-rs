@@ -174,7 +174,6 @@ rizome {c}pr-comment --against "$base" > rizome-comment.md
     }
 }
 
-/// The GitHub workflow that runs on a tag <profile>/<x.y.z> (TL-8).
 pub fn release_template(rel: &str, versions_dir: &str) -> File {
     let c = cd_prefix(rel);
     let versions = rel.split('/').chain(versions_dir.split('/')).filter(|p| !p.is_empty() && *p != ".").collect::<Vec<_>>().join("/");
@@ -301,7 +300,6 @@ Add project rules between the two markers; `rizome {c}skills update` keeps them.
 const LOCAL_BEGIN: &str = "<!-- rizome:local -->";
 const LOCAL_END: &str = "<!-- /rizome:local -->";
 
-/// content with the local sections of old put between its empty markers.
 fn keep_local(content: String, old: &str) -> String {
     let mut kept = Vec::new();
     let mut old = old;
@@ -354,7 +352,6 @@ fn agent_path(agent: &str, root: &Path) -> Option<PathBuf> {
     }
 }
 
-/// rizome skills update.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SkillsResult {
     pub written: Vec<String>,
@@ -393,7 +390,6 @@ impl Project {
         Ok(out)
     }
 
-    /// Refreshes the agent files that already exist (TL-4).
     pub fn update_skills(&self, agents: &[String]) -> Result<SkillsResult, Errors> {
         let all: Vec<String>;
         let agents = if agents.is_empty() {

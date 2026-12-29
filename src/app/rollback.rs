@@ -1,12 +1,8 @@
-//! rizome profile rollback (PF-5). The profile file is edited and laid out
-//! the way Go's hclwrite does it, so both engines write the same bytes.
-
 use super::*;
 use crate::fsys::Fsys;
 
 pub const CODE_UNKNOWN_REVISION: &str = "UNKNOWN_REVISION";
 
-/// rizome profile rollback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RollbackResult {
     pub profile: String,
@@ -17,7 +13,6 @@ pub struct RollbackResult {
 }
 
 impl Project {
-    /// Writes back the selection of an earlier revision.
     pub fn rollback_profile(&self, name: &str, revision: i64) -> Result<RollbackResult, Errors> {
         let dir = &self.cfg.project.profiles_dir;
         let all = profile::load(&DirFs::new(&self.dir), dir).map_err(|e| fail(CODE_FILES, e, "fix the profile file"))?;
@@ -87,7 +82,6 @@ impl Tok {
     }
 }
 
-/// A heredoc (without its last newline) at the start of s, else 0.
 fn heredoc_len(s: &str) -> usize {
     let Some(rest) = s.strip_prefix("<<") else { return 0 };
     let Some(nl) = rest.find('\n') else { return 0 };
@@ -143,7 +137,6 @@ fn tokens(src: &str) -> Vec<Tok> {
     out
 }
 
-/// The tokens between the braces of the profile block.
 fn body(t: &[Tok], name: &str) -> Option<(usize, usize)> {
     let quoted = format!("\"{name}\"");
     let open = (2..t.len()).find(|&i| t[i].is("{") && (t[i - 1].text == quoted || t[i - 1].text == name) && t[i - 2].text == "profile")?;
@@ -156,9 +149,9 @@ fn body(t: &[Tok], name: &str) -> Option<(usize, usize)> {
 }
 
 struct Attr {
-    start: usize, // first lead comment
+    start: usize,
     expr: (usize, usize),
-    end: usize, // past the line comment and newline
+    end: usize,
 }
 
 fn attr(t: &[Tok], (from, to): (usize, usize), name: &str) -> Option<Attr> {
@@ -201,7 +194,6 @@ fn set(t: &mut Vec<Tok>, name: &str, key: &str, value: Vec<Tok>) -> Option<()> {
     Some(())
 }
 
-/// src with the selection attributes of old and the given revision.
 fn restore(src: &str, old: &str, name: &str, revision: i64) -> Option<String> {
     let mut t = tokens(src);
     let was = tokens(old);
@@ -252,9 +244,8 @@ fn spaces_in(cell: &mut [Tok]) {
     }
 }
 
-/// hclwrite's format: indentation, spacing, then aligned "=" and comments.
 fn format(t: &mut [Tok]) {
-    let mut lines: Vec<(usize, usize, usize, usize)> = Vec::new(); // start, assign, comment, end
+    let mut lines: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut from = 0;
     for i in 0..t.len() {
         if !t[i].ends_line() && i + 1 < t.len() {

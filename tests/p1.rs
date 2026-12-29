@@ -1,6 +1,3 @@
-//! Data gates and the P1 commands on real Postgres (Docker) and real Git:
-//!   cargo test --test p1 -- --ignored
-
 use rizome::app::{self, PlanOptions, Project};
 use rizome::db::{self, PgPool};
 use rizome::postgres::{self, TempDB};

@@ -130,9 +130,6 @@ impl Repo {
         Ok(())
     }
 
-    /// Calls found with the files of the project folder dir as of each commit
-    /// from HEAD, newest first, until it returns true. A shallow clone stops
-    /// where its history ends.
     pub fn history(&self, dir: &str, mut found: impl FnMut(&MapFs) -> bool) -> Res<()> {
         use gix::revision::walk::Sorting;
         use gix::traverse::commit::simple::CommitTimeOrder;

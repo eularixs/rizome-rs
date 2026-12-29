@@ -1,11 +1,8 @@
-//! rizome feature: the nodes carrying a feature label.
-
 use super::*;
 use crate::model::Kind;
 
 pub const CODE_UNKNOWN_FEATURE: &str = "UNKNOWN_FEATURE";
 
-/// One node carrying a feature label.
 #[derive(Clone, Debug, Serialize)]
 pub struct FeatureNode {
     pub node: String,
@@ -13,7 +10,6 @@ pub struct FeatureNode {
     pub file: String,
 }
 
-/// rizome feature.
 #[derive(Clone, Debug, Serialize)]
 pub struct FeatureResult {
     pub feature: String,
@@ -21,7 +17,6 @@ pub struct FeatureResult {
 }
 
 impl Project {
-    /// Lists the nodes whose effective feature label is label.
     pub async fn feature(&self, label: &str) -> Result<FeatureResult, Errors> {
         let l = self.load(self.working_tree()).await?;
         let mut known = BTreeSet::new();

@@ -1,5 +1,3 @@
-//! TRIGGER_ORDER: a renamed trigger may fire at another place (FN-8).
-
 use super::*;
 use regex::Regex;
 use std::sync::LazyLock;

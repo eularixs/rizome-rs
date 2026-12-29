@@ -1,5 +1,3 @@
-//! rizome matrix: nodes per target.
-
 use super::*;
 use crate::state::NodeState;
 use std::collections::BTreeMap;
@@ -7,14 +5,12 @@ use std::time::Duration;
 
 const MATRIX_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// One row: a node and its cell per target.
 #[derive(Clone, Debug, Serialize)]
 pub struct MatrixNode {
     pub node: String,
-    pub cells: BTreeMap<String, String>, // target -> same | differs | missing | unreachable
+    pub cells: BTreeMap<String, String>,
 }
 
-/// rizome matrix.
 #[derive(Clone, Debug, Serialize)]
 pub struct MatrixResult {
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -26,7 +22,6 @@ pub struct MatrixResult {
 }
 
 impl Project {
-    /// Compares the working tree's node hashes with what each target records.
     pub async fn matrix(&self, prof: &str) -> Result<MatrixResult, Errors> {
         if self.cfg.targets.is_empty() {
             return Err(fail(CODE_NO_TARGET, "rizome.hcl has no target", "add a target block to rizome.hcl"));
