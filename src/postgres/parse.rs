@@ -2,7 +2,7 @@
 
 use super::lex::{lex, TokKind, Token};
 use super::plan::default_name;
-use super::{RLS_ENABLE, RLS_FORCE};
+use super::{check_partitions, RLS_ENABLE, RLS_FORCE};
 use crate::fsys::{self, Fsys};
 use crate::model::{self, Error, Errors, Kind, Node, Pos, Schema, Statement, Target};
 use std::collections::{BTreeMap, HashMap};
@@ -56,6 +56,7 @@ pub fn parse_dir(fsys: &dyn Fsys, dir: &str) -> Result<Schema, ParseError> {
     }
     adopt_matview_indexes(&mut s);
     errs.extend(check_grants(&mut s));
+    errs.extend(check_partitions(&s));
     errs.extend(check_renames(&s));
     if !errs.is_empty() {
         return Err(ParseError::Schema(Box::new(s), errs));
@@ -417,6 +418,39 @@ impl Parser<'_> {
         }
     }
 
+    fn partition(&mut self, c: &mut Cursor, st: &mut Statement, schema: &str, name: &str, anns: &[model::Annotation]) -> bool {
+        let start = c.peek();
+        if !c.accept(&["partition", "of"]) {
+            self.expected(&start, "PARTITION OF");
+            return false;
+        }
+        let Some((ps, pn)) = c.qualified() else {
+            let t = c.peek();
+            self.expected(&t, "partitioned table name");
+            return false;
+        };
+        if !c.accept(&["default"]) && !c.accept(&["for", "values"]) {
+            let t = c.peek();
+            self.fail(&t, model::CODE_UNSUPPORTED_STMT, "", "only PARTITION OF parent FOR VALUES ... or DEFAULT is supported",
+                "declare columns and constraints on the partitioned table");
+            return false;
+        }
+        while c.i < c.toks.len() {
+            let t = c.next();
+            if t.is("partition") {
+                self.fail(&t, model::CODE_UNSUPPORTED_STMT, "", "a partition that is itself partitioned is not supported", "remove PARTITION BY");
+                return false;
+            }
+        }
+        let mut n = Node::new(model::id(Kind::Table, schema, name, ""), Kind::Table, schema, name);
+        n.pos = st.pos.clone();
+        n.partition_of = model::id(Kind::Table, &ps, &pn, "");
+        let errs = model::apply(&mut n, anns, Target::Statement);
+        self.errs.extend(errs);
+        st.nodes.push(n);
+        true
+    }
+
     // ---- CREATE TABLE
 
     /// Parses CREATE TABLE [IF NOT EXISTS] name ( elements ) and adds the
@@ -429,27 +463,32 @@ impl Parser<'_> {
             return false;
         };
         let open = c.peek();
+        if open.is("partition") {
+            return self.partition(c, st, &s, &name, anns);
+        }
         if !open.is_punct("(") {
-            self.fail(&open, model::CODE_UNSUPPORTED_STMT, "", "only CREATE TABLE name (columns ...) is supported",
-                "write the columns out; PARTITION OF, OF type and AS query are not supported in this release");
+            self.fail(&open, model::CODE_UNSUPPORTED_STMT, "", "only CREATE TABLE name (columns ...) or PARTITION OF is supported",
+                "write the columns out; OF type and AS query are not supported in this release");
             return false;
         }
         if c.group().is_none() {
             self.expected(&open, "closing parenthesis");
             return false;
         }
+        let mut partitioned = false;
         while c.i < c.toks.len() {
             let t = c.next();
-            if t.is("inherits") || t.is("partition") {
-                self.fail(&t, model::CODE_UNSUPPORTED_STMT, "", format!("{} is not supported in this release", t.val.to_uppercase()),
-                    "remove it");
+            if t.is("inherits") {
+                self.fail(&t, model::CODE_UNSUPPORTED_STMT, "", "INHERITS is not supported in this release", "remove it");
                 return false;
             }
+            partitioned = partitioned || (t.is("partition") && c.accept(&["by"]));
         }
 
         let table_id = model::id(Kind::Table, &s, &name, "");
         let mut tbl = Node::new(table_id.clone(), Kind::Table, &s, &name);
         tbl.pos = st.pos.clone();
+        tbl.partitioned = partitioned;
         let errs = model::apply(&mut tbl, anns, Target::Statement);
         self.errs.extend(errs);
         st.nodes.push(tbl);
@@ -1271,6 +1310,34 @@ mod tests {
             let (_, errs) = ids(src);
             let codes: Vec<_> = errs.iter().map(|e| e.code.as_str()).collect();
             assert_eq!(codes, vec!["UNSUPPORTED_STATEMENT"], "{src}");
+        }
+    }
+
+    #[test]
+    fn partition_statements() {
+        for src in ["CREATE TABLE t (a int) INHERITS (p);", "CREATE TABLE c PARTITION OF p (a WITH OPTIONS NOT NULL) FOR VALUES IN (1);",
+            "CREATE TABLE c PARTITION OF p FOR VALUES IN (1) PARTITION BY LIST (a);"] {
+            assert_eq!(ids(src).1.iter().map(|e| e.code.as_str()).collect::<Vec<_>>(), ["UNSUPPORTED_STATEMENT"], "{src}");
+        }
+        let parse = |sql: &str| {
+            let mut fs = crate::fsys::MapFs::default();
+            fs.0.insert("schema/a.sql".into(), sql.as_bytes().to_vec());
+            match parse_dir(&fs, "schema") {
+                Ok(s) => (s, Errors::new()),
+                Err(ParseError::Schema(s, errs)) => (*s, errs),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let (s, errs) = parse("CREATE TABLE p (a int) PARTITION BY LIST (a);\nCREATE TABLE c PARTITION OF p FOR VALUES IN (1);\nCREATE TABLE d PARTITION OF p DEFAULT;");
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(s.nodes["table:public.p"].partitioned);
+        assert_eq!(s.nodes["table:public.c"].partition_of, "table:public.p");
+        assert_eq!(s.nodes["table:public.d"].partition_of, "table:public.p");
+        let head = "CREATE TABLE p (a int) PARTITION BY LIST (a);\nCREATE TABLE c PARTITION OF p DEFAULT;\n";
+        for bad in ["CREATE INDEX c_a ON c (a);", "GRANT SELECT ON c TO x;", "ALTER TABLE c ENABLE ROW LEVEL SECURITY;",
+            "-- @rizome:online\nCREATE INDEX p_a ON p (a);"] {
+            let (_, errs) = parse(&format!("{head}{bad}"));
+            assert_eq!(errs.iter().map(|e| e.code.as_str()).collect::<Vec<_>>(), ["UNSUPPORTED_STATEMENT"], "{bad}");
         }
     }
 

@@ -5,7 +5,7 @@
 use super::graph::LegacySqlVertexGenerator;
 use super::schema::{CheckConstraint, Column, Enum, Extension, ForeignKeyConstraint, Function, Index, MaterializedView, NamedSchema, Object, Procedure, Schema, Sequence, Table, TableDependency, Trigger, View};
 use super::sql_generator::{materialized_view_alter, view_alter, ForeignKeyConstraintSqlVertexGenerator};
-use super::{err, Res};
+use super::{err, not_implemented, Res};
 use std::collections::HashMap;
 
 pub trait Diff<S> {
@@ -151,7 +151,9 @@ pub fn build_schema_diff(old: Schema, new: Schema) -> Res<SchemaDiff> {
     let deleted_tables_by_name = by_name(&table_diffs.deletes);
     let table_diffs_by_name: HashMap<String, &TableDiff> = table_diffs.alters.iter().map(|d| (d.new.get_name(), d)).collect();
 
-    let index_diffs = diff_lists(&old.indexes, &new.indexes, |o, n, _, _| build_index_diff(&new_schema_tables_by_name, &added_tables_by_name, o, n))
+    let index_deps = IndexDiffDeps { new_tables: &new_schema_tables_by_name, added_tables: &added_tables_by_name,
+        old_indexes: by_name(&old.indexes), new_indexes: by_name(&new.indexes) };
+    let index_diffs = diff_lists(&old.indexes, &new.indexes, |o, n, _, _| build_index_diff(&index_deps, o, n))
         .map_err(|e| e.wrap("diffing indexes"))?;
 
     let mut fsg = ForeignKeyConstraintSqlVertexGenerator::new(&old, &new, &table_diffs);
@@ -210,9 +212,16 @@ pub fn build_schema_diff(old: Schema, new: Schema) -> Res<SchemaDiff> {
     })
 }
 
-// Partitioned tables are refused when the schema is read, so the partition
-// checks of buildTableDiff never apply.
 fn build_table_diff(old: &Table, new: &Table, _: usize, _: usize) -> Res<Option<TableDiff>> {
+    if old.is_partitioned() != new.is_partitioned() {
+        return Ok(None);
+    }
+    if old.partition_key_def != new.partition_key_def {
+        return Err(not_implemented("changing partition key def"));
+    }
+    if old.parent_table != new.parent_table {
+        return Ok(None);
+    }
     let columns_diff = diff_lists(&old.columns, &new.columns, |o, n, oi, ni| {
         Ok(Some(ColumnDiff { old: o.clone(), new: n.clone(), old_ordering: oi, new_ordering: ni }))
     }).map_err(|e| e.wrap("diffing columns"))?;
@@ -223,23 +232,45 @@ fn build_table_diff(old: &Table, new: &Table, _: usize, _: usize) -> Res<Option<
     Ok(Some(TableDiff { old: old.clone(), new: new.clone(), columns_diff, check_constraint_diff }))
 }
 
-// Indexes of partitions are refused when the schema is read, so the
-// parent-index checks of buildIndexDiff never apply.
-fn build_index_diff(new_tables: &HashMap<String, Table>, added_tables: &HashMap<String, Table>, old: &Index, new: &Index) -> Res<Option<OldAndNew<Index>>> {
+struct IndexDiffDeps<'a> {
+    new_tables: &'a HashMap<String, Table>,
+    added_tables: &'a HashMap<String, Table>,
+    old_indexes: HashMap<String, Index>,
+    new_indexes: HashMap<String, Index>,
+}
+
+fn build_index_diff(deps: &IndexDiffDeps, old: &Index, new: &Index) -> Res<Option<OldAndNew<Index>>> {
     let mut updated_old = old.clone();
-    if added_tables.contains_key(&new.owning_rel_name.get_name()) {
+    if deps.added_tables.contains_key(&new.owning_rel_name.get_name()) {
         // An index must be recreated if its owning table is recreated.
         return Ok(None);
     }
-    is_index_on_partitioned_table(new_tables, new)?;
-    // Attach the constraint using the existing index.
-    if old.constraint.is_none() && new.constraint.is_some() {
-        updated_old.constraint = new.constraint.clone();
+    if old.parent_idx.is_none() {
+        updated_old.parent_idx = new.parent_idx.clone();
     }
-    if let (Some(oc), Some(nc)) = (&old.constraint, &new.constraint) {
-        if oc.is_local && !nc.is_local {
-            updated_old.constraint.as_mut().unwrap().is_local = nc.is_local;
+    if let (Some(op), Some(np)) = (&old.parent_idx, &new.parent_idx) {
+        if op == np {
+            let name = np.get_name();
+            let find = |m: &HashMap<String, Index>| m.get(&name).cloned().ok_or_else(|| err(format!("could not find parent index {name}")));
+            if build_index_diff(deps, &find(&deps.old_indexes)?, &find(&deps.new_indexes)?).map_err(|e| e.wrap("diffing parent index"))?.is_none() {
+                return Ok(None);
+            }
         }
+    }
+    let partitioned = is_index_on_partitioned_table(deps.new_tables, new).map_err(|e| e.wrap("checking if index is on partitioned table"))?;
+    if !partitioned {
+        // Attach the constraint using the existing index.
+        if old.constraint.is_none() && new.constraint.is_some() {
+            updated_old.constraint = new.constraint.clone();
+        }
+        if let (Some(oc), Some(nc)) = (&old.constraint, &new.constraint) {
+            if oc.is_local && !nc.is_local {
+                updated_old.constraint.as_mut().unwrap().is_local = nc.is_local;
+            }
+        }
+    }
+    if partitioned && old.is_invalid && !new.is_invalid {
+        updated_old.is_invalid = false;
     }
     if updated_old != *new {
         return Ok(None);
@@ -247,13 +278,14 @@ fn build_index_diff(new_tables: &HashMap<String, Table>, added_tables: &HashMap<
     Ok(Some(old_and_new(old, new)))
 }
 
-/// Whether the index's table is partitioned: never, since partitioned tables
-/// are refused, but the table must exist in the new schema.
+/// Whether the index's table is partitioned. A partition's index is not on a
+/// partitioned table, nor is a materialized view's.
 pub fn is_index_on_partitioned_table(new_tables: &HashMap<String, Table>, index: &Index) -> Res<bool> {
-    if index.owning_rel_kind != "m" && !new_tables.contains_key(&index.owning_rel_name.get_name()) {
-        return Err(err(format!("could not find table in new schema with name {}", index.owning_rel_name.get_name())));
+    if index.owning_rel_kind == "m" {
+        return Ok(false);
     }
-    Ok(false)
+    let name = index.owning_rel_name.get_name();
+    new_tables.get(&name).map(Table::is_partitioned).ok_or_else(|| err(format!("could not find table in new schema with name {name}")))
 }
 
 fn build_foreign_key_constraint_diff(fsg: &mut ForeignKeyConstraintSqlVertexGenerator, added_tables: &HashMap<String, Table>,

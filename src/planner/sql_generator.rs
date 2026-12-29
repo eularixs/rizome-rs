@@ -5,9 +5,8 @@
 //! materialized_view_sql_generator.go.
 //!
 //! WithNoConcurrentIndexOps is fixed: indexes are created and dropped without
-//! CONCURRENTLY. Partitions, policies, row level security and table
-//! privileges are refused when the schema is read, so their generators (and
-//! the partition branches) are not ported.
+//! CONCURRENTLY. The policy, row level security and table privilege
+//! generators are not ported: rizome plans those itself.
 
 use super::diff::{by_name, is_index_on_partitioned_table, ColumnDiff, Diff, ListDiff, OldAndNew, SchemaDiff, SqlGroupedByEffect, TableDiff};
 use super::graph::{
@@ -22,7 +21,7 @@ use super::schema::{
 use super::*;
 use rand::RngCore;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 const MAX_POSTGRES_IDENTIFIER_SIZE: usize = 63;
@@ -77,7 +76,8 @@ pub fn alter_schema(diff: SchemaDiff) -> Res<Vec<Statement>> {
         .map_err(|e| e.wrap("resolving named schema sql statements"))?;
 
     let mut partial = PartialSqlGraph::default();
-    partial.concat(generate_partial_graph(&mut TableSqlVertexGenerator, &diff.table_diffs).map_err(|e| e.wrap("resolving table diff"))?);
+    let mut tables = TableSqlVertexGenerator { deleted_tables_by_name: &deleted_tables, tables_in_new_schema_by_name: &tables_in_new, table_diffs_by_name: &table_diffs_by_name };
+    partial.concat(generate_partial_graph(&mut tables, &diff.table_diffs).map_err(|e| e.wrap("resolving table diff"))?);
 
     let extension_statements = resolve_to_sql_grouped_by_effect(&diff.extension_diffs, extension_add, extension_delete, extension_alter)
         .map_err(|e| e.wrap("resolving extension diff"))?;
@@ -86,6 +86,9 @@ pub fn alter_schema(diff: SchemaDiff) -> Res<Vec<Statement>> {
     let materialized_views_in_new = by_name(&diff.new.materialized_views);
     let deleted_materialized_views = by_name(&diff.materialized_view_diffs.deletes);
     let added_materialized_views = by_name(&diff.materialized_view_diffs.adds);
+
+    let mut attach = AttachPartitionSqlVertexGenerator::new(&diff.new.indexes, &diff.table_diffs.adds);
+    partial.concat(generate_partial_graph(&mut attach, &diff.table_diffs).map_err(|e| e.wrap("resolving attach partition diff"))?);
 
     let mut rename = RenameConflictingIndexSqlVertexGenerator { old_schema_indexes_by_name: by_name(&diff.old.indexes), index_renames_by_old_name: HashMap::new() };
     partial.concat(generate_partial_graph(&mut rename, &diff.index_diffs).map_err(|e| e.wrap("resolving renaming conflicting indexes diff"))?);
@@ -98,6 +101,7 @@ pub fn alter_schema(diff: SchemaDiff) -> Res<Vec<Statement>> {
         added_materialized_views_by_name: &added_materialized_views,
         materialized_views_in_new_schema_by_name: &materialized_views_in_new,
         renames: &rename.index_renames_by_old_name,
+        attached_after_index_builds: &attach.attached_after_index_builds,
     };
     partial.concat(generate_partial_graph(&mut indexes, &diff.index_diffs).map_err(|e| e.wrap("resolving index diff"))?);
 
@@ -198,16 +202,36 @@ fn enum_alter(d: &OldAndNew<Enum>) -> Res<Vec<Statement>> {
 // ---------------------------------------------------------------------------
 // Tables
 
-/// The table generator. Its partition-related state is not ported.
-struct TableSqlVertexGenerator;
+struct TableSqlVertexGenerator<'a> {
+    deleted_tables_by_name: &'a HashMap<String, Table>,
+    tables_in_new_schema_by_name: &'a HashMap<String, Table>,
+    table_diffs_by_name: &'a HashMap<String, &'a TableDiff>,
+}
 
-impl LegacySqlVertexGenerator<Table, TableDiff> for TableSqlVertexGenerator {
+impl LegacySqlVertexGenerator<Table, TableDiff> for TableSqlVertexGenerator<'_> {
     fn add_stmts(&mut self, table: &Table) -> Res<Vec<Statement>> {
+        let mut check_constraints = table.check_constraints.clone();
+        if let Some(parent) = &table.parent_table {
+            if table.is_partitioned() {
+                return Err(not_implemented("partitioned partitions"));
+            }
+            if !check_constraints.is_empty() {
+                return Err(not_implemented("check constraints on partitions"));
+            }
+            if let Some(base) = self.tables_in_new_schema_by_name.get(&parent.get_name()) {
+                check_constraints = base.check_constraints.clone();
+            }
+        }
+
         let mut column_defs = Vec::new();
         for column in &table.columns {
             column_defs.push(format!("\t{}", build_column_definition(column).map_err(|e| e.wrap("building column definition"))?));
         }
-        let mut stmts = vec![stmt(format!("CREATE TABLE {} (\n{}\n)", table.name.get_fq_escaped_name(), column_defs.join(",\n")), vec![])];
+        let mut create = format!("CREATE TABLE {} (\n{}\n)", table.name.get_fq_escaped_name(), column_defs.join(",\n"));
+        if table.is_partitioned() {
+            create += &format!(" PARTITION BY {}", table.partition_key_def);
+        }
+        let mut stmts = vec![stmt(create, vec![])];
 
         let csg = CheckConstraintSqlVertexGenerator {
             table_name: table.name.clone(),
@@ -217,7 +241,7 @@ impl LegacySqlVertexGenerator<Table, TableDiff> for TableSqlVertexGenerator {
             deleted_columns_by_name: HashMap::new(),
             is_new_table: true,
         };
-        for cc in &table.check_constraints {
+        for cc in &check_constraints {
             let add = csg.add_check(cc).map_err(|e| e.wrap(format!("generating add check constraint statements for check constraint {}", cc.name)))?;
             // Remove hazards from statements since the table is brand new.
             stmts.extend(strip_migration_hazards(add));
@@ -231,11 +255,24 @@ impl LegacySqlVertexGenerator<Table, TableDiff> for TableSqlVertexGenerator {
     }
 
     fn delete_stmts(&mut self, table: &Table) -> Res<Vec<Statement>> {
+        if let Some(parent) = &table.parent_table {
+            if !self.deleted_tables_by_name.contains_key(&parent.get_name()) {
+                return Err(not_implemented("deleting partitions without dropping parent table"));
+            }
+            return Ok(vec![]);
+        }
         Ok(vec![stmt(format!("DROP TABLE {}", table.name.get_fq_escaped_name()), vec![hazard(HAZARD_DELETES_DATA, "Deletes all rows in the table (and the table itself)")])])
     }
 
     fn alter_stmts(&mut self, diff: &TableDiff) -> Res<Vec<Statement>> {
-        let mut stmts = self.alter_base_table(diff).map_err(|e| e.wrap("altering base table"))?;
+        if diff.old.is_partition() != diff.new.is_partition() {
+            return Err(not_implemented("changing a partition to no longer be a partition (or vice versa)"));
+        }
+        let mut stmts = if diff.new.is_partition() {
+            self.alter_partition(diff).map_err(|e| e.wrap("altering partition"))?
+        } else {
+            self.alter_base_table(diff).map_err(|e| e.wrap("altering base table"))?
+        };
         if diff.old.replica_identity != diff.new.replica_identity {
             stmts.push(alter_replica_identity_statement(&diff.new.name, &diff.new.replica_identity).map_err(|e| e.wrap("building replica identity statement"))?);
         }
@@ -247,16 +284,53 @@ impl LegacySqlVertexGenerator<Table, TableDiff> for TableSqlVertexGenerator {
     }
 
     fn get_add_alter_dependencies(&self, table: &Table, _: Option<&Table>) -> Res<Vec<Dependency>> {
-        Ok(vec![run_after(&self.get_sql_vertex_id(table, DIFF_TYPE_ADD_ALTER), &self.get_sql_vertex_id(table, DIFF_TYPE_DELETE))])
+        let id = self.get_sql_vertex_id(table, DIFF_TYPE_ADD_ALTER);
+        let mut deps = vec![run_after(&id, &self.get_sql_vertex_id(table, DIFF_TYPE_DELETE))];
+        if let Some(parent) = &table.parent_table {
+            deps.push(run_after(&id, &build_table_vertex_id(parent, DIFF_TYPE_ADD_ALTER)));
+        }
+        Ok(deps)
     }
 
-    fn get_delete_dependencies(&self, _: &Table) -> Res<Vec<Dependency>> {
-        Ok(vec![])
+    fn get_delete_dependencies(&self, table: &Table) -> Res<Vec<Dependency>> {
+        Ok(table.parent_table.iter()
+            .map(|p| run_after(&self.get_sql_vertex_id(table, DIFF_TYPE_DELETE), &build_table_vertex_id(p, DIFF_TYPE_DELETE))).collect())
     }
 }
 
-impl TableSqlVertexGenerator {
+impl TableSqlVertexGenerator<'_> {
+    fn alter_partition(&self, diff: &TableDiff) -> Res<Vec<Statement>> {
+        if diff.old.for_values != diff.new.for_values {
+            return Err(not_implemented("altering partition FOR VALUES"));
+        }
+        let checks = &diff.check_constraint_diff;
+        if !checks.adds.is_empty() || !checks.deletes.is_empty() || !checks.alters.is_empty() {
+            return Err(not_implemented("check constraints on partitions"));
+        }
+        let parent = diff.new.parent_table.as_ref().and_then(|p| self.table_diffs_by_name.get(&p.get_name()));
+        let prefix = alter_table_prefix(&diff.new.name);
+        let mut stmts = Vec::new();
+        for cd in diff.columns_diff.alters.iter().filter(|cd| cd.old.is_nullable != cd.new.is_nullable) {
+            let by_parent = parent.and_then(|p| p.columns_diff.alters.iter().find(|c| c.new.name == cd.new.name))
+                .is_some_and(|c| cd.new.is_nullable == c.new.is_nullable && c.new.is_nullable != c.old.is_nullable);
+            if by_parent {
+                continue;
+            }
+            let column = format!("{prefix} ALTER COLUMN {}", escape_identifier(&cd.new.name));
+            stmts.push(if cd.new.is_nullable {
+                stmt(format!("{column} DROP NOT NULL"), vec![])
+            } else {
+                stmt(format!("{column} SET NOT NULL"), vec![hazard(HAZARD_ACQUIRES_ACCESS_EXCLUSIVE_LOCK,
+                    "Marking a column as not null requires a full table scan, which will lock out writes on the partition")])
+            });
+        }
+        Ok(stmts)
+    }
+
     fn alter_base_table(&self, diff: &TableDiff) -> Res<Vec<Statement>> {
+        if diff.old.partition_key_def != diff.new.partition_key_def {
+            return Err(not_implemented("changing partition key def"));
+        }
         let mut check_diff = diff.check_constraint_diff.clone();
         let mut temp_ccs = Vec::new();
         for col_diff in get_dangerous_not_null_alters(&diff.columns_diff.alters, &diff.new.check_constraints, &diff.old.check_constraints) {
@@ -351,6 +425,63 @@ fn random_uuid() -> String {
         }
     }
     out
+}
+
+struct AttachPartitionSqlVertexGenerator {
+    indexes_in_new_schema_by_table_name: HashMap<String, Vec<Index>>,
+    added_tables_by_name: HashMap<String, Table>,
+    attached_after_index_builds: HashSet<String>,
+}
+
+impl AttachPartitionSqlVertexGenerator {
+    fn new(new_indexes: &[Index], added_tables: &[Table]) -> Self {
+        let added_tables_by_name = by_name(added_tables);
+        let attached_after_index_builds = added_tables.iter()
+            .filter(|t| t.parent_table.as_ref().is_some_and(|p| !added_tables_by_name.contains_key(&p.get_name())))
+            .map(|t| t.get_name()).collect();
+        AttachPartitionSqlVertexGenerator {
+            indexes_in_new_schema_by_table_name: build_indexes_by_table_name_map(new_indexes),
+            added_tables_by_name,
+            attached_after_index_builds,
+        }
+    }
+}
+
+impl LegacySqlVertexGenerator<Table, TableDiff> for AttachPartitionSqlVertexGenerator {
+    fn add_stmts(&mut self, table: &Table) -> Res<Vec<Statement>> {
+        Ok(table.parent_table.iter()
+            .map(|p| stmt(format!("{} ATTACH PARTITION {} {}", alter_table_prefix(p), table.name.get_fq_escaped_name(), table.for_values), vec![])).collect())
+    }
+
+    fn delete_stmts(&mut self, _: &Table) -> Res<Vec<Statement>> {
+        Ok(vec![])
+    }
+
+    fn alter_stmts(&mut self, _: &TableDiff) -> Res<Vec<Statement>> {
+        Ok(vec![])
+    }
+
+    fn get_sql_vertex_id(&self, table: &Table, diff_type: &str) -> String {
+        build_schema_obj_vertex_id("attachpartition", &table.get_name(), diff_type)
+    }
+
+    fn get_add_alter_dependencies(&self, table: &Table, old: Option<&Table>) -> Res<Vec<Dependency>> {
+        let (Some(parent), None) = (&table.parent_table, old) else { return Ok(vec![]) };
+        let id = self.get_sql_vertex_id(table, DIFF_TYPE_ADD_ALTER);
+        let mut deps = vec![run_after(&id, &build_table_vertex_id(&table.name, DIFF_TYPE_ADD_ALTER))];
+        let indexes = |t: &str| self.indexes_in_new_schema_by_table_name.get(t).into_iter().flatten()
+            .map(|i| build_index_vertex_id(&i.get_schema_qualified_name(), DIFF_TYPE_ADD_ALTER));
+        if self.added_tables_by_name.contains_key(&parent.get_name()) {
+            deps.extend(indexes(&parent.get_name()).map(|i| run_before(&id, &i)));
+        } else {
+            deps.extend(indexes(&table.get_name()).map(|i| run_after(&id, &i)));
+        }
+        Ok(deps)
+    }
+
+    fn get_delete_dependencies(&self, _: &Table) -> Res<Vec<Dependency>> {
+        Ok(vec![])
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -593,6 +724,7 @@ struct IndexSqlVertexGenerator<'a> {
     materialized_views_in_new_schema_by_name: &'a HashMap<String, MaterializedView>,
     // Renames made by the rename generator (old name -> unescaped new name).
     renames: &'a HashMap<String, String>,
+    attached_after_index_builds: &'a HashSet<String>,
 }
 
 impl LegacySqlVertexGenerator<Index, OldAndNew<Index>> for IndexSqlVertexGenerator<'_> {
@@ -621,6 +753,12 @@ impl LegacySqlVertexGenerator<Index, OldAndNew<Index>> for IndexSqlVertexGenerat
         if dropped {
             return Ok(vec![]);
         }
+        if index.parent_idx.is_some() {
+            if index.constraint.as_ref().is_some_and(|c| c.is_local) {
+                return Err(not_implemented("dropping an index partition that backs a local constraint is not supported"));
+            }
+            return Ok(vec![]);
+        }
         if let Some(c) = &index.constraint {
             // Dropping the constraint drops the index. The index may have
             // been renamed, which renames the constraint.
@@ -642,10 +780,16 @@ impl LegacySqlVertexGenerator<Index, OldAndNew<Index>> for IndexSqlVertexGenerat
     fn alter_stmts(&mut self, diff: &OldAndNew<Index>) -> Res<Vec<Statement>> {
         let mut stmts = Vec::new();
         let mut old = diff.old.clone();
-        is_index_on_partitioned_table(self.tables_in_new_schema_by_name, &diff.new)?;
+        if is_index_on_partitioned_table(self.tables_in_new_schema_by_name, &diff.new)? && old.is_invalid && !diff.new.is_invalid {
+            old.is_invalid = false;
+        }
         if old.constraint.is_none() && diff.new.constraint.is_some() {
             stmts.push(add_index_constraint(&diff.new).map_err(|e| e.wrap("generating add constraint statement"))?);
             old.constraint = diff.new.constraint.clone();
+        }
+        if old.parent_idx.is_none() && diff.new.parent_idx.is_some() {
+            stmts.push(build_attach_index(&diff.new));
+            old.parent_idx = diff.new.parent_idx.clone();
         }
         if old != diff.new {
             return Err(err(format!("index diff could not be resolved: old={old:?} new={:?}", diff.new)));
@@ -659,11 +803,15 @@ impl LegacySqlVertexGenerator<Index, OldAndNew<Index>> for IndexSqlVertexGenerat
 
     fn get_add_alter_dependencies(&self, index: &Index, _: Option<&Index>) -> Res<Vec<Dependency>> {
         let id = self.get_sql_vertex_id(index, DIFF_TYPE_ADD_ALTER);
-        Ok(vec![
+        let mut deps = vec![
             // Rename the old version of the index (if any) before the new one is added.
             run_after(&id, &build_rename_conflicting_index_vertex_id(&index.get_schema_qualified_name(), DIFF_TYPE_ADD_ALTER)),
             run_after(&id, &build_owner_vertex_id(index, DIFF_TYPE_ADD_ALTER)),
-        ])
+        ];
+        if let Some(parent) = &index.parent_idx {
+            deps.push(run_after(&id, &build_index_vertex_id(parent, DIFF_TYPE_ADD_ALTER)));
+        }
+        Ok(deps)
     }
 
     fn get_delete_dependencies(&self, index: &Index) -> Res<Vec<Dependency>> {
@@ -673,6 +821,9 @@ impl LegacySqlVertexGenerator<Index, OldAndNew<Index>> for IndexSqlVertexGenerat
             run_after(&id, &build_rename_conflicting_index_vertex_id(&index.get_schema_qualified_name(), DIFF_TYPE_ADD_ALTER)),
             run_after(&id, &build_owner_vertex_id(index, DIFF_TYPE_DELETE)),
         ];
+        if let Some(parent) = &index.parent_idx {
+            deps.push(run_after(&id, &build_index_vertex_id(parent, DIFF_TYPE_DELETE)));
+        }
         deps.extend(self.add_deps_on_relation_add_alter_if_necessary(index));
         Ok(deps)
     }
@@ -683,11 +834,19 @@ impl IndexSqlVertexGenerator<'_> {
         if index.is_invalid {
             return Err(not_implemented("can't create an invalid index"));
         }
-        is_index_on_partitioned_table(self.tables_in_new_schema_by_name, index)?;
+        let partitioned = is_index_on_partitioned_table(self.tables_in_new_schema_by_name, index)?;
+        if let Some(c) = index.constraint.as_ref().filter(|_| partitioned) {
+            return Ok(vec![stmt(format!("ALTER TABLE ONLY {} ADD CONSTRAINT {} {}", index.owning_rel_name.get_fq_escaped_name(),
+                c.escaped_constraint_name, c.constraint_def), vec![])]);
+        }
         // Non-concurrent (WithNoConcurrentIndexOps).
-        let mut stmts = vec![stmt(index.get_index_def_stmt.clone(), vec![hazard_index_create_acquires_lock()])];
+        let hazards = if partitioned { vec![] } else { vec![hazard_index_create_acquires_lock()] };
+        let mut stmts = vec![stmt(index.get_index_def_stmt.clone(), hazards)];
         if index.constraint.is_some() {
             stmts.push(add_index_constraint(index).map_err(|e| e.wrap("generating add constraint statement"))?);
+        }
+        if index.parent_idx.is_some() && !self.attached_after_index_builds.contains(&index.owning_rel_name.get_name()) {
+            stmts.push(build_attach_index(index));
         }
         Ok(stmts)
     }
@@ -704,7 +863,10 @@ impl IndexSqlVertexGenerator<'_> {
             return vec![];
         };
         // Forces the index drop before the table's add/alter statements.
-        let deps = vec![run_before(&self.get_sql_vertex_id(index, DIFF_TYPE_DELETE), &build_table_vertex_id(&index.owning_rel_name, DIFF_TYPE_ADD_ALTER))];
+        let mut deps = vec![run_before(&self.get_sql_vertex_id(index, DIFF_TYPE_DELETE), &build_table_vertex_id(&index.owning_rel_name, DIFF_TYPE_ADD_ALTER))];
+        if let Some(base) = &parent_table.parent_table {
+            deps.push(run_before(&self.get_sql_vertex_id(index, DIFF_TYPE_DELETE), &build_table_vertex_id(base, DIFF_TYPE_ADD_ALTER)));
+        }
         // Drop a primary key index before the table is altered (nullability changes).
         if index.is_pk() {
             return deps;
@@ -716,6 +878,11 @@ impl IndexSqlVertexGenerator<'_> {
         }
         vec![]
     }
+}
+
+fn build_attach_index(index: &Index) -> Statement {
+    let parent = index.parent_idx.as_ref().map(|p| p.get_fq_escaped_name()).unwrap_or_default();
+    stmt(format!("ALTER INDEX {parent} ATTACH PARTITION {}", index.get_schema_qualified_name().get_fq_escaped_name()), vec![])
 }
 
 fn on_materialized_view(index: &Index) -> bool {
@@ -881,6 +1048,22 @@ pub struct ForeignKeyConstraintSqlVertexGenerator {
     index_in_old_schema_by_table_name: HashMap<String, Vec<Index>>,
     // Same, for adds.
     indexes_in_new_schema_by_table_name: HashMap<String, Vec<Index>>,
+    added_tables_by_name: HashMap<String, Table>,
+    children_in_old_schema_by_partitioned_index_name: HashMap<String, Vec<Index>>,
+    children_in_new_schema_by_partitioned_index_name: HashMap<String, Vec<Index>>,
+}
+
+fn build_children_by_partitioned_index_name_map(indexes: &[Index]) -> HashMap<String, Vec<Index>> {
+    let parents: HashMap<String, String> = indexes.iter().filter_map(|i| i.parent_idx.as_ref().map(|p| (i.get_name(), p.get_name()))).collect();
+    let mut out: HashMap<String, Vec<Index>> = HashMap::new();
+    for idx in indexes {
+        let Some(mut root) = parents.get(&idx.get_name()) else { continue };
+        while let Some(p) = parents.get(root) {
+            root = p;
+        }
+        out.entry(root.clone()).or_default().push(idx.clone());
+    }
+    out
 }
 
 fn build_indexes_by_table_name_map(indexes: &[Index]) -> HashMap<String, Vec<Index>> {
@@ -892,12 +1075,14 @@ fn build_indexes_by_table_name_map(indexes: &[Index]) -> HashMap<String, Vec<Ind
 }
 
 impl ForeignKeyConstraintSqlVertexGenerator {
-    // Partitioned indexes (and so their children maps) are refused when the schema is read.
-    pub fn new(old: &Schema, new: &Schema, _table_diffs: &ListDiff<Table, TableDiff>) -> Self {
+    pub fn new(old: &Schema, new: &Schema, table_diffs: &ListDiff<Table, TableDiff>) -> Self {
         ForeignKeyConstraintSqlVertexGenerator {
             new_schema_tables_by_name: by_name(&new.tables),
             index_in_old_schema_by_table_name: build_indexes_by_table_name_map(&old.indexes),
             indexes_in_new_schema_by_table_name: build_indexes_by_table_name_map(&new.indexes),
+            added_tables_by_name: by_name(&table_diffs.adds),
+            children_in_old_schema_by_partitioned_index_name: build_children_by_partitioned_index_name_map(&old.indexes),
+            children_in_new_schema_by_partitioned_index_name: build_children_by_partitioned_index_name_map(&new.indexes),
         }
     }
 }
@@ -905,17 +1090,23 @@ impl ForeignKeyConstraintSqlVertexGenerator {
 impl LegacySqlVertexGenerator<ForeignKeyConstraint, OldAndNew<ForeignKeyConstraint>> for ForeignKeyConstraintSqlVertexGenerator {
     fn add_stmts(&mut self, con: &ForeignKeyConstraint) -> Res<Vec<Statement>> {
         if con.is_valid {
-            if !self.new_schema_tables_by_name.contains_key(&con.owning_table.get_name()) {
+            let Some(table) = self.new_schema_tables_by_name.get(&con.owning_table.get_name()) else {
                 return Err(err(format!("could not find table with name {}", con.owning_table.get_name())));
+            };
+            if !table.is_partitioned() {
+                return Ok(vec![
+                    stmt(format!("{} {} NOT VALID", add_constraint_prefix(&con.owning_table, &con.escaped_name), con.constraint_def), vec![]),
+                    validate_constraint_statement(&con.owning_table, &con.escaped_name),
+                ]);
             }
-            // The table is never partitioned: add NOT VALID, then validate,
-            // so no SHARE ROW EXCLUSIVE lock is held while validating.
-            return Ok(vec![
-                stmt(format!("{} {} NOT VALID", add_constraint_prefix(&con.owning_table, &con.escaped_name), con.constraint_def), vec![]),
-                validate_constraint_statement(&con.owning_table, &con.escaped_name),
-            ]);
         }
-        Ok(vec![stmt(format!("{} {}", add_constraint_prefix(&con.owning_table, &con.escaped_name), con.constraint_def), vec![])])
+        let mut hazards = Vec::new();
+        let both_new = self.added_tables_by_name.contains_key(&con.owning_table.get_name())
+            && self.added_tables_by_name.contains_key(&con.foreign_table.get_name());
+        if con.is_valid && !both_new {
+            hazards.push(hazard(HAZARD_ACQUIRES_SHARE_ROW_EXCLUSIVE_LOCK, "This will lock writes to the owning table and referenced table while the constraint is being added. Instead, consider adding the constraint as NOT VALID and validating it later."));
+        }
+        Ok(vec![stmt(format!("{} {}", add_constraint_prefix(&con.owning_table, &con.escaped_name), con.constraint_def), hazards)])
     }
 
     fn delete_stmts(&mut self, con: &ForeignKeyConstraint) -> Res<Vec<Statement>> {
@@ -954,6 +1145,9 @@ impl LegacySqlVertexGenerator<ForeignKeyConstraint, OldAndNew<ForeignKeyConstrai
         // After every index of the referenced table is built.
         for i in self.indexes_in_new_schema_by_table_name.get(&con.foreign_table.get_name()).into_iter().flatten() {
             deps.push(run_after(&id, &build_index_vertex_id(&i.get_schema_qualified_name(), DIFF_TYPE_ADD_ALTER)));
+            for c in self.children_in_new_schema_by_partitioned_index_name.get(&i.get_name()).into_iter().flatten() {
+                deps.push(run_after(&id, &build_index_vertex_id(&c.get_schema_qualified_name(), DIFF_TYPE_ADD_ALTER)));
+            }
         }
         Ok(deps)
     }
@@ -967,6 +1161,9 @@ impl LegacySqlVertexGenerator<ForeignKeyConstraint, OldAndNew<ForeignKeyConstrai
         // Before any index of the referenced table is dropped.
         for i in self.index_in_old_schema_by_table_name.get(&con.foreign_table.get_name()).into_iter().flatten() {
             deps.push(run_before(&id, &build_index_vertex_id(&i.get_schema_qualified_name(), DIFF_TYPE_DELETE)));
+            for c in self.children_in_old_schema_by_partitioned_index_name.get(&i.get_name()).into_iter().flatten() {
+                deps.push(run_before(&id, &build_index_vertex_id(&c.get_schema_qualified_name(), DIFF_TYPE_DELETE)));
+            }
         }
         Ok(deps)
     }

@@ -497,6 +497,75 @@ async fn publications_columns_and_schemas() {
     other.drop_db().await;
 }
 
+const PARTITIONED: &str = "CREATE TABLE event (
+  id int NOT NULL,
+  region text NOT NULL,
+  body text,
+  CONSTRAINT event_pkey PRIMARY KEY (id, region),
+  CONSTRAINT event_body CHECK (body <> '')
+) PARTITION BY LIST (region);
+CREATE INDEX event_body_idx ON event (body);
+CREATE TABLE event_eu PARTITION OF event FOR VALUES IN ('eu');
+CREATE TABLE event_other PARTITION OF event DEFAULT;
+ALTER TABLE event ENABLE ROW LEVEL SECURITY;
+CREATE POLICY eu_only ON event FOR SELECT TO rz_user USING (region = 'eu');
+GRANT SELECT ON event TO rz_user;
+CREATE PUBLICATION feed FOR TABLE event WITH (publish_via_partition_root = true);
+";
+
+#[tokio::test]
+#[ignore]
+async fn partitions_lifecycle() {
+    for major in majors() {
+        let t = temp(major).await;
+        let (dir, p) = project("partitions", major);
+        roles(&t.db).await;
+        exec(&t.db, "ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO rz_api").await;
+
+        write(&dir, PARTITIONED);
+        apply_all(&p, &t.url).await;
+        exec(&t.db, "INSERT INTO event VALUES (1, 'eu', 'a'), (2, 'us', 'b')").await;
+        expect(&t.db, "rz_user", "SELECT count(*)::text FROM event", "1").await;
+        expect(&t.db, "rz_user", "SELECT count(*)::text FROM event_eu", "denied").await;
+        expect(&t.db, "rz_api", "SELECT count(*)::text FROM event_other", "denied").await;
+
+        exec(&t.db, "CREATE TABLE event_runtime PARTITION OF event FOR VALUES IN ('jp')").await;
+        assert_eq!(drifted(&p, &t.url).await, Vec::<String>::new(), "pg{major}: a run-time partition is drift");
+
+        let added = format!("{PARTITIONED}CREATE TABLE event_us PARTITION OF event FOR VALUES IN ('id');\n");
+        write(&dir, &added);
+        apply_all(&p, &t.url).await;
+        assert_eq!(text(&t.db, "SELECT count(*)::text FROM pg_inherits WHERE inhparent = 'event'::regclass").await, "4",
+            "pg{major}: the run-time partition is gone or the new one is missing");
+
+        write(&dir, &format!("{added}CREATE INDEX event_region_idx ON event (region);\n"));
+        let errs = match p.plan(options(&t.url)).await {
+            Ok(r) => r.errors,
+            Err(e) => e,
+        };
+        assert!(errs.iter().any(|e| e.code == postgres::CODE_PARTITION_CHANGE),
+            "pg{major}: an index on an existing partitioned table must be refused: {}", errors_string(&errs));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        t.drop_db().await;
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn partitions_pull_round_trip() {
+    for major in majors() {
+        let t = temp(major).await;
+        let (dir, p) = project("partitions-pull", major);
+        roles(&t.db).await;
+        write(&dir, PARTITIONED);
+        apply_all(&p, &t.url).await;
+        assert_eq!(changed(&p, &t.url).await, Vec::<String>::new(), "pg{major}: pull after apply");
+        std::fs::remove_dir_all(&dir).unwrap();
+        t.drop_db().await;
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn publications_need_superuser() {

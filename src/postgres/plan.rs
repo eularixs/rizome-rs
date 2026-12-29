@@ -1,7 +1,7 @@
 //! Planner: moves a database from one schema to another (port of
 //! adapters/postgres/plan.go), on top of the pg-schema-diff port in crate::planner.
 
-use super::{policy_fixes, privilege_fixes, publication_fixes, qname, quote_ident, read_catalog, Catalog, Constraint, Declared, Domain, Enum, Res, Table, TargetFacts, TempDB, DEFAULT_SCHEMA};
+use super::{partition_changes, policy_fixes, privilege_fixes, publication_fixes, qname, quote_ident, read_catalog, Catalog, Constraint, Declared, Domain, Enum, Res, Table, TargetFacts, TempDB, DEFAULT_SCHEMA};
 use crate::db::{self, Row};
 use crate::model::{self, Error, Errors, Kind};
 use crate::planner::{self, escape_identifier as escape};
@@ -123,6 +123,10 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
     }
     let from_cat = read_catalog(&from.db, declared).await.map_err(|e| fail(e.to_string()))?;
 
+    let errs = partition_changes(&from_cat, &to_cat);
+    if !errs.is_empty() {
+        return Err(errs);
+    }
     let kinds = diff_kinds(&from_cat, &to_cat)?;
 
     // Pass 1 (AP-4): drop dependents of nodes whose interface changes or

@@ -77,7 +77,7 @@ pub(super) async fn read_privileges(c: &mut Catalog, conn: &mut PgConnection, co
     let us = user_schemas();
     for r in rows(conn, &format!("SELECT c.oid::bigint, {}
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE c.relkind IN ('r', 'v', 'm', 'S') AND {us}", acl_list("c.relacl", "c.relowner"))).await? {
+        WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S') AND {us}", acl_list("c.relacl", "c.relowner"))).await? {
         let (oid, acl): (i64, String) = (r.try_get(0)?, r.try_get(1)?);
         let id = c.oids.get(&key("pg_class", oid, 0)).cloned().unwrap_or_default();
         c.add_privileges(id, Privileges { acl, oid, ..Default::default() });
@@ -328,7 +328,10 @@ pub(super) fn privilege_fixes(before: &Catalog, after: &Catalog, to: &Catalog, f
         let Some(got) = after.privs.get(id) else { continue };
         let old = before.privs.get(id);
         let aspect = if id.starts_with("column:") { "seq" } else { "acl" };
-        let declared = facts.declared.contains(&format!("{aspect} {id}"));
+        let mut declared = facts.declared.contains(&format!("{aspect} {id}"));
+        if let Some(t) = to.tables.get(id).filter(|t| !t.parent.is_empty()) {
+            declared = facts.declared.contains(&format!("acl {}", t.parent)) || facts.declared.contains(&format!("rls {}", t.parent));
+        }
         let created = old.is_none_or(|o| o.oid != got.oid);
         let extra = if declared && created { facts.defaults_for(id) } else { vec![] };
         let mut sqls = Vec::new();

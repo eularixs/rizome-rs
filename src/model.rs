@@ -165,6 +165,8 @@ pub struct Node {
     pub gates: Vec<Requirement>,
     pub renamed_from: String,
     pub roles: Vec<String>,
+    pub partitioned: bool,
+    pub partition_of: String,
 
     /// Index of the statement that creates this node in Schema::statements.
     pub stmt: usize,
@@ -187,6 +189,8 @@ impl Node {
             gates: Vec::new(),
             renamed_from: String::new(),
             roles: Vec::new(),
+            partitioned: false,
+            partition_of: String::new(),
             stmt: 0,
         }
     }

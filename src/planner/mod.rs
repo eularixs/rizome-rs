@@ -4,9 +4,8 @@
 //! Those three options are fixed here. Statement timeouts and the current
 //! schema hash are not ported (rizome reads only DDL and hazards).
 //!
-//! Object kinds rizome never creates (policies and row level security, table
-//! privileges, partitioned tables and partitions) are not ported: reading a
-//! schema that holds any of them fails.
+//! Policies, row level security and table privileges are not ported: rizome
+//! plans them itself.
 
 mod diff;
 mod graph;

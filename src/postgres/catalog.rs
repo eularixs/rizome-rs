@@ -41,6 +41,9 @@ pub struct Table {
     pub name: String,
     pub options: String,
     pub rls: String,
+    pub partition_by: String,
+    pub parent: String,
+    pub bound: String,
     pub columns: Vec<Column>,
     pub constraints: Vec<Constraint>, // table-level constraint and fk nodes
 }
@@ -254,16 +257,30 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&
     // Tables and views.
     let mut rel_oid: HashMap<i64, String> = HashMap::new();
     for r in rows(conn, &format!("SELECT c.oid::bigint, c.relkind::text, n.nspname, c.relname, coalesce(array_to_string(c.reloptions, ','), ''),
-        c.relrowsecurity, c.relforcerowsecurity
+        c.relrowsecurity, c.relforcerowsecurity,
+        CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) ELSE '' END, coalesce(pg_get_expr(c.relpartbound, c.oid), ''),
+        coalesce(pn.nspname, ''), coalesce(pc.relname, '')
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE c.relkind IN ('r', 'v', 'm') AND NOT c.relispartition AND {us} AND {}
+        LEFT JOIN pg_inherits i ON i.inhrelid = c.oid AND c.relispartition
+        LEFT JOIN pg_class pc ON pc.oid = i.inhparent LEFT JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+        WHERE c.relkind IN ('r', 'p', 'v', 'm') AND NOT (c.relispartition AND c.relkind = 'p')
+        AND {us} AND {}
         ORDER BY 3, 4", not_ext_member("pg_class", "c.oid"))).await? {
         let (oid, kind, schema, name, opts): (i64, String, String, String, String) =
             (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?, r.try_get(4)?);
-        if kind == "r" {
+        if kind == "r" || kind == "p" {
             let id = model::id(Kind::Table, &schema, &name, "");
             let rls = policies::rls_state(r.try_get(5)?, r.try_get(6)?);
-            c.tables.insert(id.clone(), Table { id: id.clone(), schema, name, options: opts, rls, ..Default::default() });
+            let (parent_schema, parent_name): (String, String) = (r.try_get(9)?, r.try_get(10)?);
+            let mut parent = String::new();
+            if !parent_name.is_empty() {
+                parent = model::id(Kind::Table, &parent_schema, &parent_name, "");
+                if declared.is_none_or(|d| !d(&id)) {
+                    continue;
+                }
+            }
+            c.tables.insert(id.clone(), Table { id: id.clone(), schema, name, options: opts, rls, partition_by: r.try_get(7)?, bound: r.try_get(8)?,
+                parent, ..Default::default() });
             rel_oid.insert(oid, id);
         } else {
             let (k, views) = if kind == "v" { (Kind::View, &mut c.views) } else { (Kind::Matview, &mut c.matviews) };
@@ -291,7 +308,7 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&
             WHERE dp.classid = 'pg_class'::regclass AND dp.refclassid = 'pg_class'::regclass AND dp.refobjid = a.attrelid
             AND dp.refobjsubid = a.attnum AND dp.deptype = 'a'
             AND pg_get_expr(d.adbin, d.adrelid) = 'nextval(' || quote_literal(s.oid::regclass::text) || '::regclass)') sq ON true
-        WHERE c.relkind IN ('r', 'v', 'm') AND a.attnum > 0 AND NOT a.attisdropped AND {us}
+        WHERE c.relkind IN ('r', 'p', 'v', 'm') AND a.attnum > 0 AND NOT a.attisdropped AND {us}
         ORDER BY 1, 2")).await? {
         let rel: i64 = r.try_get(0)?;
         let mut col = Column {
@@ -301,6 +318,9 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&
         };
         let Some(owner) = rel_oid.get(&rel) else { continue };
         if let Some(t) = c.tables.get_mut(owner) {
+            if !t.parent.is_empty() {
+                continue;
+            }
             col.table = t.id.clone();
             col.id = model::id(Kind::Column, &t.schema, &t.name, &col.name);
             c.oids.insert(key("pg_class", rel, col.num), col.id.clone());
@@ -316,11 +336,11 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&
         coalesce(array_length(co.conkey, 1), 0)::int, coalesce(co.conkey[1], 0)::int, co.conindid::bigint,
         ARRAY(SELECT a.attname FROM unnest(co.conkey) WITH ORDINALITY u(num, i) JOIN pg_attribute a ON a.attrelid = co.conrelid AND a.attnum = u.num ORDER BY u.i)
         FROM pg_constraint co JOIN pg_class c ON c.oid = co.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE co.contype IN ('p', 'u', 'c', 'x', 'f') AND c.relkind = 'r' AND {us}
+        WHERE co.contype IN ('p', 'u', 'c', 'x', 'f') AND c.relkind IN ('r', 'p') AND co.conparentid = 0 AND {us}
         ORDER BY 2, 3")).await? {
         let (oid, rel, idx): (i64, i64, i64) = (r.try_get(0)?, r.try_get(1)?, r.try_get(7)?);
         let mut k = Constraint { name: r.try_get(2)?, typ: r.try_get(3)?, def: r.try_get(4)?, cols: r.try_get(5)?, col1: r.try_get(6)?, col_names: r.try_get(8)?, ..Default::default() };
-        let Some(tid) = rel_oid.get(&rel).filter(|id| c.tables.contains_key(*id)).cloned() else { continue };
+        let Some(tid) = rel_oid.get(&rel).filter(|id| c.tables.get(*id).is_some_and(|t| t.parent.is_empty())).cloned() else { continue };
         let t = c.tables.get_mut(&tid).unwrap();
         k.table = t.id.clone();
         k.id = model::id(k.kind(), &t.schema, &t.name, &k.name);
@@ -350,14 +370,23 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&
     for r in rows(conn, &format!("SELECT i.indexrelid::bigint, i.indrelid::bigint, n.nspname::text, ic.relname::text, pg_get_indexdef(i.indexrelid), i.indisvalid
         FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_namespace n ON n.oid = ic.relnamespace
         JOIN pg_class tc ON tc.oid = i.indrelid
-        WHERE tc.relkind IN ('r', 'm') AND {us}
+        WHERE tc.relkind IN ('r', 'p', 'm') AND {us}
+          AND NOT EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = i.indexrelid)
           AND NOT EXISTS (SELECT 1 FROM pg_constraint co WHERE co.conindid = i.indexrelid AND co.conrelid = i.indrelid AND co.contype IN ('p', 'u', 'x'))
         ORDER BY 3, 4")).await? {
         let (oid, rel, schema, name): (i64, i64, String, String) = (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?);
         let Some(table) = rel_oid.get(&rel).filter(|id| c.tables.contains_key(*id) || c.matviews.contains_key(*id)).cloned() else { continue };
+        let t = c.tables.get(&table);
+        if t.is_some_and(|t| !t.parent.is_empty()) {
+            continue;
+        }
+        let mut def: String = r.try_get(4)?;
+        if t.is_some_and(|t| !t.partition_by.is_empty()) {
+            def = def.replacen(" ON ONLY ", " ON ", 1);
+        }
         let id = model::id(Kind::Index, &schema, &name, "");
         c.oids.insert(key("pg_class", oid, 0), id.clone());
-        c.indexes.insert(id.clone(), Index { id, table, def: r.try_get(4)?, valid: r.try_get(5)? });
+        c.indexes.insert(id.clone(), Index { id, table, def, valid: r.try_get(5)? });
     }
 
     // Views: definition and rewrite rules (what pg_depend points at).
@@ -399,7 +428,7 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&
         FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE NOT t.tgisinternal AND {us} ORDER BY 2, 3")).await? {
         let (oid, table_oid, name): (i64, i64, String) = (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?);
-        let Some(t) = rel_oid.get(&table_oid).and_then(|id| c.tables.get(id)) else { continue };
+        let Some(t) = rel_oid.get(&table_oid).and_then(|id| c.tables.get(id)).filter(|t| t.parent.is_empty()) else { continue };
         let id = model::id(Kind::Trigger, &t.schema, &t.name, &name);
         let tg = Trigger { id: id.clone(), table: t.id.clone(), def: r.try_get(3)?, enabled: r.try_get(4)?, table_oid };
         c.oids.insert(key("pg_trigger", oid, 0), id.clone());
@@ -532,6 +561,12 @@ impl Catalog {
         for t in self.tables.values() {
             let mut table = J::obj([("options", J::s(&t.options))]);
             set(&mut table, "rls", &t.rls);
+            set(&mut table, "partition_by", &t.partition_by);
+            if !t.parent.is_empty() {
+                set(&mut table, "partition_of", &t.parent);
+                set(&mut table, "bound", &t.bound);
+                g.use_(&t.id, &t.parent);
+            }
             add(g, &t.id, Kind::Table, table, Some(J::obj([])));
             for col in &t.columns {
                 let mut inline: Vec<[String; 2]> = col.inline.iter().map(|k| [k.name.clone(), k.def.clone()]).collect();

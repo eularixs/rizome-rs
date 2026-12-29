@@ -74,7 +74,9 @@ fn render_hcl(t: &Tree, keep: Option<&(dyn Fn(&str) -> bool + Sync)>) -> String 
         match n.kind {
             Kind::Table => {
                 w.open(&format!("table {}", hclfile::quote(&strip(id, "table:"))));
-                w.attrs(&[("feature", q(&n.own)), ("hash", q(&n.hash)), ("rls", q(&jstr(def.get("rls")))), ("acl", q(&jstr(def.get("acl"))))]);
+                w.attrs(&[("feature", q(&n.own)), ("hash", q(&n.hash)), ("rls", q(&jstr(def.get("rls")))), ("acl", q(&jstr(def.get("acl")))),
+                    ("partition_by", q(&jstr(def.get("partition_by")))), ("partition_of", q(&jstr(def.get("partition_of")))),
+                    ("bound", q(&jstr(def.get("bound"))))]);
                 for cid in children.get(id.as_str()).map(|v| v.as_slice()).unwrap_or_default() {
                     let c = &t.nodes[*cid];
                     let cd = def_map(c);

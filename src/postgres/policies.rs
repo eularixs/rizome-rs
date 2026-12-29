@@ -36,7 +36,7 @@ pub(super) async fn read_policies(c: &mut Catalog, conn: &mut PgConnection, rel_
         WHERE {us} ORDER BY 2, 3")).await? {
         let (oid, rel, name): (i64, i64, String) = (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?);
         let (cmd, roles): (String, String) = (r.try_get(4)?, r.try_get(7)?);
-        let Some(t) = rel_oid.get(&rel).and_then(|id| c.tables.get(id)).filter(|t| manages(m, "rls", &t.id)) else { continue };
+        let Some(t) = rel_oid.get(&rel).and_then(|id| c.tables.get(id)).filter(|t| t.parent.is_empty() && manages(m, "rls", &t.id)) else { continue };
         let mut roles: Vec<String> = serde_json::from_str(&roles)?;
         roles.sort();
         let command = match cmd.as_str() {

@@ -146,6 +146,12 @@ impl Catalog {
                 lines.push(format!("{pre}  CONSTRAINT {} {}", quote_ident(&k.name), k.def));
             }
             let mut sql = format!("CREATE TABLE {} (\n{}\n)", qname(&t.schema, &t.name), lines.join(",\n"));
+            if let Some(p) = self.tables.get(&t.parent) {
+                sql = format!("CREATE TABLE {} PARTITION OF {} {}", qname(&t.schema, &t.name), qname(&p.schema, &p.name), t.bound);
+            }
+            if !t.partition_by.is_empty() {
+                sql += &format!(" PARTITION BY {}", t.partition_by);
+            }
             if !t.options.is_empty() {
                 sql += &format!(" WITH ({})", t.options);
             }

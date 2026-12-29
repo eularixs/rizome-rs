@@ -183,7 +183,7 @@ async fn pull_round_trip() {
         let r = p.pull(&t.url, false).await.unwrap_or_else(|e| panic!("{}", errors_string(&e)));
         assert!(!r.baseline.is_empty());
         let warned: Vec<&str> = r.warnings.iter().filter(|w| w.code == "UNSUPPORTED_OBJECT").map(|w| w.msg.as_str()).collect();
-        for want in ["composite type public.pair", "range type public.span", "partitioned table public.parts",
+        for want in ["composite type public.pair", "range type public.span",
             "partition public.parts_1", "rule keep", "aggregate total_of"] {
             assert!(warned.iter().any(|w| w.contains(want)), "pg{major}: no warning for {want} in {warned:#?}");
         }
@@ -195,7 +195,8 @@ async fn pull_round_trip() {
         assert!(again.changed.is_empty(), "pg{major}: second pull changed {:?}", again.changed);
 
         let mut fs = MapFs::default();
-        fs.0.insert("schema/objects.sql".into(), (objects_sql(&[]) + "CREATE POLICY mine ON customer USING (true);\n").into_bytes());
+        fs.0.insert("schema/objects.sql".into(),
+            (objects_sql(&[]) + "CREATE POLICY mine ON customer USING (true);\nCREATE TABLE parts (a int) PARTITION BY RANGE (a);\n").into_bytes());
         let source = postgres::parse_dir(&fs, "schema").unwrap();
         let pulled = postgres::parse_dir(&DirFs::new(&dir), "schema").unwrap_or_else(|e| panic!("{e}"));
         let (a, b) = (temp(major).await, temp(major).await);

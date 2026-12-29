@@ -192,7 +192,9 @@ impl Project {
         let ann = |id: &str| wt.schema.nodes.get(id).cloned();
         let rendered = live.render(&order, Some(&keep), Some(&ann));
         let sdir = &self.cfg.project.schema_dir;
-        let unsupported = postgres::unsupported(&t.db).await.map_err(target_down)?;
+        let mut unsupported = postgres::unsupported(&t.db).await.map_err(target_down)?;
+        unsupported.retain(|e| !live.tables.values().any(|t| !t.parent.is_empty()
+            && e.msg.starts_with(&format!("partition {}.{} ", postgres::quote_ident(&t.schema), postgres::quote_ident(&t.name)))));
         let mut res = PullResult { warnings: seq_warns.into_iter().chain(unsupported).collect(), ..Default::default() };
         let mut files: BTreeMap<String, String> = BTreeMap::new();
         let read_file = |f: &str| std::fs::read_to_string(self.dir.join(f));

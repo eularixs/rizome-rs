@@ -9,10 +9,10 @@ pub const CODE_UNSUPPORTED_OBJECT: &str = "UNSUPPORTED_OBJECT";
 pub async fn unsupported(db: &PgPool) -> Res<Errors> {
     let us = user_schemas();
     let q = format!("SELECT what, name FROM (
-        SELECT CASE WHEN c.relispartition THEN 'partition' WHEN c.relkind = 'p' THEN 'partitioned table' ELSE 'foreign table' END AS what,
+        SELECT CASE WHEN c.relkind = 'f' THEN 'foreign table' WHEN c.relkind = 'p' THEN 'sub-partitioned table' ELSE 'partition' END AS what,
             format('%I.%I', n.nspname, c.relname) AS name
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE (c.relkind IN ('p', 'f') OR (c.relkind = 'r' AND c.relispartition)) AND {us} AND {}
+        WHERE (c.relkind = 'f' OR (c.relkind IN ('r', 'p') AND c.relispartition)) AND {us} AND {}
         UNION ALL
         SELECT CASE t.typtype WHEN 'c' THEN 'composite type' WHEN 'r' THEN 'range type' ELSE 'base type' END, format('%I.%I', n.nspname, t.typname)
         FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace LEFT JOIN pg_class c ON c.oid = t.typrelid

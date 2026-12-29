@@ -139,6 +139,19 @@ pub struct Table {
     pub columns: Vec<Column>,
     pub check_constraints: Vec<CheckConstraint>,
     pub replica_identity: String,
+    pub partition_key_def: String,
+    pub parent_table: Option<SchemaQualifiedName>,
+    pub for_values: String,
+}
+
+impl Table {
+    pub fn is_partitioned(&self) -> bool {
+        !self.partition_key_def.is_empty()
+    }
+
+    pub fn is_partition(&self) -> bool {
+        self.parent_table.is_some()
+    }
 }
 
 impl Object for Table {
@@ -214,6 +227,7 @@ pub struct Index {
     pub constraint: Option<IndexConstraint>,
     // The output of pg_get_indexdef.
     pub get_index_def_stmt: String,
+    pub parent_idx: Option<SchemaQualifiedName>,
 }
 
 impl Index {
@@ -983,7 +997,6 @@ impl Fetcher<'_> {
 /// Fetches the database schema (GetSchema with WithIncludeSchemas).
 pub async fn get_schema(db: &PgPool, include: &[String]) -> Res<Schema> {
     let f = Fetcher { db, include };
-    unsupported(&f).await?;
     Ok(Schema {
         named_schemas: f.fetch_named_schemas().await.map_err(|e| e.wrap("getting named schemas"))?,
         extensions: f.fetch_extensions().await.map_err(|e| e.wrap("getting extensions"))?,
@@ -998,30 +1011,6 @@ pub async fn get_schema(db: &PgPool, include: &[String]) -> Res<Schema> {
         views: f.fetch_views().await.map_err(|e| e.wrap("getting views"))?,
         materialized_views: f.fetch_materialized_views().await.map_err(|e| e.wrap("getting materialized views"))?,
     })
-}
-
-/// Refuses the object kinds this port leaves out, so they can never be
-/// planned wrong: rizome's state files cannot create them.
-async fn unsupported(f: &Fetcher<'_>) -> Res<()> {
-    let mut found: Vec<String> = Vec::new();
-    let mut add = |kind: &str, schema: &str, name: &str| found.push(format!("{kind} {}", build_name_from_unescaped(name, schema).get_fq_escaped_name()));
-    for r in f.rows(GET_TABLES).await? {
-        let schema: String = r.try_get("table_schema_name")?;
-        if !f.keep(&schema) {
-            continue;
-        }
-        let name: String = r.try_get("table_name")?;
-        let partitioned = !r.try_get::<String, _>("partition_key_def")?.is_empty() || !r.try_get::<String, _>("parent_table_name")?.is_empty();
-        if partitioned {
-            add("partitioned table or partition", &schema, &name);
-        }
-    }
-    if !found.is_empty() {
-        found.sort();
-        found.dedup();
-        return Err(err(format!("the planner does not support {}", found.join(", "))));
-    }
-    Ok(())
 }
 
 impl Fetcher<'_> {
@@ -1114,6 +1103,12 @@ impl Fetcher<'_> {
                 continue;
             }
             let oid: Oid = r.try_get("oid")?;
+            let parent_name: String = r.try_get("parent_table_name")?;
+            let parent_table = if parent_name.is_empty() {
+                None
+            } else {
+                Some(build_name_from_unescaped(&parent_name, &r.try_get::<String, _>("parent_table_schema_name")?))
+            };
             let mut columns = Vec::new();
             for c in db::query(GET_COLUMNS_FOR_TABLE).bind(oid).fetch_all(self.db).await
                 .map_err(|e| Error::from(e).wrap(format!("GetColumnsForTable({})", oid.0)))? {
@@ -1124,8 +1119,8 @@ impl Fetcher<'_> {
                     SchemaQualifiedName { escaped_name: escape_identifier(&collation_name), schema_name: c.try_get("collation_schema_name")? }
                 };
                 let identity_type: String = c.try_get("identity_type")?;
-                // Partitions are refused, so no column is a partition's (whose identity is the parent's).
-                let identity = if identity_type.is_empty() {
+                // A partition's identity columns are owned by the parent.
+                let identity = if identity_type.is_empty() || parent_table.is_some() {
                     None
                 } else {
                     Some(ColumnIdentity {
@@ -1157,6 +1152,9 @@ impl Fetcher<'_> {
                 name,
                 columns,
                 replica_identity: r.try_get("replica_identity")?,
+                partition_key_def: r.try_get("partition_key_def")?,
+                parent_table,
+                for_values: r.try_get("partition_for_values")?,
             });
         }
         Ok(out)
@@ -1192,11 +1190,13 @@ impl Fetcher<'_> {
                 continue;
             }
             let name: String = r.try_get("index_name")?;
-            // Partitioned indexes belong to refused kinds.
             let relkind: String = r.try_get("owning_table_relkind")?;
-            if (relkind != "r" && relkind != "m") || !r.try_get::<String, _>("parent_index_name")?.is_empty() {
-                return Err(err(format!("index {name} on a relation of kind {relkind:?} or a partition: not supported by the planner")));
-            }
+            let parent_name: String = r.try_get("parent_index_name")?;
+            let parent_idx = if parent_name.is_empty() {
+                None
+            } else {
+                Some(build_name_from_unescaped(&parent_name, &r.try_get::<String, _>("parent_index_schema_name")?))
+            };
             let constraint_name: String = r.try_get("constraint_name")?;
             let constraint = if constraint_name.is_empty() {
                 None
@@ -1217,6 +1217,7 @@ impl Fetcher<'_> {
                 is_invalid: !r.try_get::<bool, _>("index_is_valid")?,
                 is_unique: r.try_get("index_is_unique")?,
                 constraint,
+                parent_idx,
             });
         }
         Ok(out)
