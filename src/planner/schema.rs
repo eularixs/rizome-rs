@@ -41,13 +41,16 @@ impl Object for SchemaQualifiedName {
 pub struct Schema {
     pub named_schemas: Vec<NamedSchema>,
     pub extensions: Vec<Extension>,
+    pub enums: Vec<Enum>,
     pub tables: Vec<Table>,
     pub indexes: Vec<Index>,
     pub foreign_key_constraints: Vec<ForeignKeyConstraint>,
     pub sequences: Vec<Sequence>,
     pub functions: Vec<Function>,
+    pub procedures: Vec<Procedure>,
     pub triggers: Vec<Trigger>,
     pub views: Vec<View>,
+    pub materialized_views: Vec<MaterializedView>,
 }
 
 impl Schema {
@@ -55,6 +58,7 @@ impl Schema {
     pub fn normalize(mut self) -> Schema {
         sort_by_name(&mut self.named_schemas);
         sort_by_name(&mut self.extensions);
+        sort_by_name(&mut self.enums);
         sort_by_name(&mut self.tables);
         for t in &mut self.tables {
             // Don't normalize columns order: it is derived from the catalogs.
@@ -71,11 +75,14 @@ impl Schema {
         for f in &mut self.functions {
             sort_by_name(&mut f.depends_on_functions);
         }
+        sort_by_name(&mut self.procedures);
         sort_by_name(&mut self.triggers);
         sort_by_name(&mut self.views);
-        for v in &mut self.views {
-            sort_by_name(&mut v.table_dependencies);
-            for d in &mut v.table_dependencies {
+        sort_by_name(&mut self.materialized_views);
+        for deps in self.views.iter_mut().map(|v| &mut v.table_dependencies)
+            .chain(self.materialized_views.iter_mut().map(|v| &mut v.table_dependencies)) {
+            sort_by_name(deps);
+            for d in deps {
                 d.columns.sort();
             }
         }
@@ -107,6 +114,18 @@ pub struct Extension {
 }
 
 impl Object for Extension {
+    fn get_name(&self) -> String {
+        self.name.get_name()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enum {
+    pub name: SchemaQualifiedName,
+    pub labels: Vec<String>,
+}
+
+impl Object for Enum {
     fn get_name(&self) -> String {
         self.name.get_name()
     }
@@ -188,6 +207,7 @@ pub struct Index {
     // Not qualified: the schema is the table's. Use get_schema_qualified_name.
     pub name: String,
     pub owning_rel_name: SchemaQualifiedName,
+    pub owning_rel_kind: String,
     pub columns: Vec<String>,
     pub is_invalid: bool,
     pub is_unique: bool,
@@ -327,6 +347,37 @@ impl Object for View {
     fn get_name(&self) -> String {
         self.name.get_name()
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Procedure {
+    pub name: SchemaQualifiedName,
+    pub def: String,
+}
+
+impl Object for Procedure {
+    fn get_name(&self) -> String {
+        self.name.get_name()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterializedView {
+    pub name: SchemaQualifiedName,
+    pub view_definition: String,
+    pub options: BTreeMap<String, String>,
+    pub tablespace: String,
+    pub table_dependencies: Vec<TableDependency>,
+}
+
+impl Object for MaterializedView {
+    fn get_name(&self) -> String {
+        self.name.get_name()
+    }
+}
+
+pub fn escape_literal(val: &str) -> String {
+    format!("'{}'", val.replace('\0', "").replace('\'', "''"))
 }
 
 /// pgx.Identifier{name}.Sanitize().
@@ -1028,13 +1079,16 @@ pub async fn get_schema(db: &PgPool, include: &[String]) -> Res<Schema> {
     Ok(Schema {
         named_schemas: f.fetch_named_schemas().await.map_err(|e| e.wrap("getting named schemas"))?,
         extensions: f.fetch_extensions().await.map_err(|e| e.wrap("getting extensions"))?,
+        enums: f.fetch_enums().await.map_err(|e| e.wrap("getting enums"))?,
         tables: f.fetch_tables().await.map_err(|e| e.wrap("getting tables"))?,
         indexes: f.fetch_indexes().await.map_err(|e| e.wrap("getting indexes"))?,
         foreign_key_constraints: f.fetch_foreign_key_cons().await.map_err(|e| e.wrap("getting foreign key constraints"))?,
         sequences: f.fetch_sequences().await.map_err(|e| e.wrap("getting sequences"))?,
         functions: f.fetch_functions().await.map_err(|e| e.wrap("getting functions"))?,
+        procedures: f.fetch_procedures().await.map_err(|e| e.wrap("getting procedures"))?,
         triggers: f.fetch_triggers().await.map_err(|e| e.wrap("getting triggers"))?,
         views: f.fetch_views().await.map_err(|e| e.wrap("getting views"))?,
+        materialized_views: f.fetch_materialized_views().await.map_err(|e| e.wrap("getting materialized views"))?,
     })
 }
 
@@ -1043,24 +1097,6 @@ pub async fn get_schema(db: &PgPool, include: &[String]) -> Res<Schema> {
 async fn unsupported(f: &Fetcher<'_>) -> Res<()> {
     let mut found: Vec<String> = Vec::new();
     let mut add = |kind: &str, schema: &str, name: &str| found.push(format!("{kind} {}", build_name_from_unescaped(name, schema).get_fq_escaped_name()));
-    for r in f.rows(GET_ENUMS).await? {
-        let schema: String = r.try_get("enum_schema_name")?;
-        if f.keep(&schema) {
-            add("enum", &schema, &r.try_get::<String, _>("enum_name")?);
-        }
-    }
-    for r in db::query(GET_PROCS).bind(b'p' as i8).fetch_all(f.db).await? {
-        let schema: String = r.try_get("func_schema_name")?;
-        if f.keep(&schema) {
-            add("procedure", &schema, &r.try_get::<String, _>("func_name")?);
-        }
-    }
-    for r in f.rows(GET_MATERIALIZED_VIEWS).await? {
-        let schema: String = r.try_get("schema_name")?;
-        if f.keep(&schema) {
-            add("materialized view", &schema, &r.try_get::<String, _>("view_name")?);
-        }
-    }
     for r in f.rows(GET_POLICIES).await? {
         let schema: String = r.try_get("owning_table_schema_name")?;
         if f.keep(&schema) {
@@ -1117,6 +1153,57 @@ impl Fetcher<'_> {
                     version: r.try_get("extension_version")?,
                 });
             }
+        }
+        Ok(out)
+    }
+
+    async fn fetch_enums(&self) -> Res<Vec<Enum>> {
+        let mut out = Vec::new();
+        for r in self.rows(GET_ENUMS).await.map_err(|e| e.wrap("GetEnums"))? {
+            let schema: String = r.try_get("enum_schema_name")?;
+            if self.keep(&schema) {
+                out.push(Enum {
+                    name: build_name_from_unescaped(&r.try_get::<String, _>("enum_name")?, &schema),
+                    labels: r.try_get::<Option<Vec<String>>, _>("enum_labels")?.unwrap_or_default(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fetch_procedures(&self) -> Res<Vec<Procedure>> {
+        let mut out = Vec::new();
+        for r in db::query(GET_PROCS).bind(b'p' as i8).fetch_all(self.db).await.map_err(|e| Error::from(e).wrap("GetProcs"))? {
+            let schema: String = r.try_get("func_schema_name")?;
+            if self.keep(&schema) {
+                out.push(Procedure {
+                    name: build_proc_name(&r.try_get::<String, _>("func_name")?, &r.try_get::<String, _>("func_identity_arguments")?, &schema),
+                    def: r.try_get("func_def")?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fetch_materialized_views(&self) -> Res<Vec<MaterializedView>> {
+        let mut out = Vec::new();
+        for r in self.rows(GET_MATERIALIZED_VIEWS).await.map_err(|e| e.wrap("GetMaterializedViews"))? {
+            let schema: String = r.try_get("schema_name")?;
+            if !self.keep(&schema) {
+                continue;
+            }
+            let name: String = r.try_get("view_name")?;
+            let options = rel_options_to_map(&r.try_get::<Option<Vec<String>>, _>("rel_options")?.unwrap_or_default())
+                .map_err(|e| e.wrap(format!("materialized view ({name:?})")))?;
+            let table_dependencies = parse_json_table_dependencies(&r.try_get::<Option<Vec<String>>, _>("table_dependencies")?.unwrap_or_default())
+                .map_err(|e| e.wrap("parsing schema qualified names JSON"))?;
+            out.push(MaterializedView {
+                name: build_name_from_unescaped(&name, &schema),
+                view_definition: r.try_get("view_definition")?,
+                options,
+                tablespace: r.try_get("tablespace_name")?,
+                table_dependencies,
+            });
         }
         Ok(out)
     }
@@ -1212,9 +1299,9 @@ impl Fetcher<'_> {
                 continue;
             }
             let name: String = r.try_get("index_name")?;
-            // Partitioned indexes and indexes of materialized views belong to refused kinds.
+            // Partitioned indexes belong to refused kinds.
             let relkind: String = r.try_get("owning_table_relkind")?;
-            if relkind != "r" || !r.try_get::<String, _>("parent_index_name")?.is_empty() {
+            if (relkind != "r" && relkind != "m") || !r.try_get::<String, _>("parent_index_name")?.is_empty() {
                 return Err(err(format!("index {name} on a relation of kind {relkind:?} or a partition: not supported by the planner")));
             }
             let constraint_name: String = r.try_get("constraint_name")?;
@@ -1230,6 +1317,7 @@ impl Fetcher<'_> {
             };
             out.push(Index {
                 owning_rel_name: build_name_from_unescaped(&r.try_get::<String, _>("table_name")?, &schema),
+                owning_rel_kind: relkind,
                 name,
                 columns: r.try_get::<Option<Vec<String>>, _>("column_names")?.unwrap_or_default(),
                 get_index_def_stmt: r.try_get("def_stmt")?,

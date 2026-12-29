@@ -1,11 +1,13 @@
 //! Port of the SQL generation half of pg-schema-diff pkg/diff/sql_generator.go
-//! and of named_schema_sql_generator.go, function_sql_vertex_generator.go,
-//! trigger_sql_vertex_generator.go and view_sql_generator.go.
+//! and of named_schema_sql_generator.go, enum_sql_generator.go,
+//! function_sql_vertex_generator.go, procedure_sql_vertex_generator.go,
+//! trigger_sql_vertex_generator.go, view_sql_generator.go and
+//! materialized_view_sql_generator.go.
 //!
 //! WithNoConcurrentIndexOps is fixed: indexes are created and dropped without
-//! CONCURRENTLY. Partitions, enums, procedures, materialized views, policies,
-//! row level security and table privileges are refused when the schema is
-//! read, so their generators (and the partition branches) are not ported.
+//! CONCURRENTLY. Partitions, policies, row level security and table
+//! privileges are refused when the schema is read, so their generators (and
+//! the partition branches) are not ported.
 
 use super::diff::{by_name, is_index_on_partitioned_table, ColumnDiff, Diff, ListDiff, OldAndNew, SchemaDiff, SqlGroupedByEffect, TableDiff};
 use super::graph::{
@@ -13,9 +15,9 @@ use super::graph::{
     PartialSqlGraph, SqlVertex, SqlVertexGenerator, DIFF_TYPE_ADD_ALTER, DIFF_TYPE_DELETE, PRIORITY_LATER, PRIORITY_SOONER,
 };
 use super::schema::{
-    escape_identifier, fq_escaped_column_name, CheckConstraint, Column, ColumnIdentity, Extension, ForeignKeyConstraint, Function, Index,
-    NamedSchema, Object, Schema, SchemaQualifiedName, Sequence, Table, Trigger, View, COLUMN_IDENTITY_TYPE_ALWAYS, COLUMN_IDENTITY_TYPE_BY_DEFAULT,
-    REPLICA_IDENTITY_DEFAULT,
+    escape_identifier, escape_literal, fq_escaped_column_name, CheckConstraint, Column, ColumnIdentity, Enum, Extension, ForeignKeyConstraint, Function, Index,
+    MaterializedView, NamedSchema, Object, Procedure, Schema, SchemaQualifiedName, Sequence, Table, Trigger, View, COLUMN_IDENTITY_TYPE_ALWAYS,
+    COLUMN_IDENTITY_TYPE_BY_DEFAULT, REPLICA_IDENTITY_DEFAULT,
 };
 use super::*;
 use rand::RngCore;
@@ -79,6 +81,11 @@ pub fn alter_schema(diff: SchemaDiff) -> Res<Vec<Statement>> {
 
     let extension_statements = resolve_to_sql_grouped_by_effect(&diff.extension_diffs, extension_add, extension_delete, extension_alter)
         .map_err(|e| e.wrap("resolving extension diff"))?;
+    let enum_statements = resolve_to_sql_grouped_by_effect(&diff.enum_diffs, enum_add, enum_delete, enum_alter)
+        .map_err(|e| e.wrap("resolving enum diff"))?;
+    let materialized_views_in_new = by_name(&diff.new.materialized_views);
+    let deleted_materialized_views = by_name(&diff.materialized_view_diffs.deletes);
+    let added_materialized_views = by_name(&diff.materialized_view_diffs.adds);
 
     let mut rename = RenameConflictingIndexSqlVertexGenerator { old_schema_indexes_by_name: by_name(&diff.old.indexes), index_renames_by_old_name: HashMap::new() };
     partial.concat(generate_partial_graph(&mut rename, &diff.index_diffs).map_err(|e| e.wrap("resolving renaming conflicting indexes diff"))?);
@@ -87,6 +94,9 @@ pub fn alter_schema(diff: SchemaDiff) -> Res<Vec<Statement>> {
         deleted_tables_by_name: &deleted_tables,
         added_tables_by_name: &added_tables,
         tables_in_new_schema_by_name: &tables_in_new,
+        deleted_materialized_views_by_name: &deleted_materialized_views,
+        added_materialized_views_by_name: &added_materialized_views,
+        materialized_views_in_new_schema_by_name: &materialized_views_in_new,
         renames: &rename.index_renames_by_old_name,
     };
     partial.concat(generate_partial_graph(&mut indexes, &diff.index_diffs).map_err(|e| e.wrap("resolving index diff"))?);
@@ -100,8 +110,12 @@ pub fn alter_schema(diff: SchemaDiff) -> Res<Vec<Statement>> {
         .map_err(|e| e.wrap("resolving sequence ownership diff"))?);
 
     partial.concat(generate_partial_graph(&mut FunctionSqlVertexGenerator, &diff.function_diffs).map_err(|e| e.wrap("resolving function diff"))?);
+    partial.concat(generate_partial_graph(&mut ProcedureSqlVertexGenerator { new_schema: &diff.new }, &diff.procedure_diffs)
+        .map_err(|e| e.wrap("resolving procedure diff"))?);
     partial.concat(generate_partial_graph(&mut TriggerSqlVertexGenerator, &diff.trigger_diffs).map_err(|e| e.wrap("resolving trigger diff"))?);
     partial.concat(generate_partial_graph(&mut ViewSqlGenerator, &diff.view_diffs).map_err(|e| e.wrap("resolving view diff"))?);
+    partial.concat(generate_partial_graph(&mut MaterializedViewSqlGenerator, &diff.materialized_view_diffs)
+        .map_err(|e| e.wrap("resolving materialized view diff"))?);
 
     let graph = graph_from_partials(partial).map_err(|e| e.wrap("converting to graph"))?;
     let graph_statements = graph.to_ordered_statements().map_err(|e| e.wrap("getting ordered statements"))?;
@@ -113,7 +127,10 @@ pub fn alter_schema(diff: SchemaDiff) -> Res<Vec<Statement>> {
     out.extend(named_schema_statements.alters);
     out.extend(extension_statements.adds);
     out.extend(extension_statements.alters);
+    out.extend(enum_statements.adds);
+    out.extend(enum_statements.alters);
     out.extend(graph_statements);
+    out.extend(enum_statements.deletes);
     out.extend(extension_statements.deletes);
     out.extend(named_schema_statements.deletes);
     Ok(out)
@@ -143,6 +160,39 @@ fn named_schema_add(s: &NamedSchema) -> Res<Vec<Statement>> {
 
 fn named_schema_delete(s: &NamedSchema) -> Res<Vec<Statement>> {
     Ok(vec![stmt(format!("DROP SCHEMA {}", escape_identifier(&s.name)), vec![])])
+}
+
+fn enum_add(e: &Enum) -> Res<Vec<Statement>> {
+    let labels: Vec<String> = e.labels.iter().map(|l| escape_literal(l)).collect();
+    Ok(vec![stmt(format!("CREATE TYPE {} AS ENUM ({})", e.name.get_fq_escaped_name(), labels.join(", ")), vec![])])
+}
+
+fn enum_delete(e: &Enum) -> Res<Vec<Statement>> {
+    Ok(vec![stmt(format!("DROP TYPE {}", e.name.get_fq_escaped_name()), vec![])])
+}
+
+fn enum_alter(d: &OldAndNew<Enum>) -> Res<Vec<Statement>> {
+    let (old, new) = (&d.old, &d.new);
+    if old.labels.iter().any(|l| !new.labels.contains(l)) {
+        let mut out = enum_delete(old)?;
+        out.extend(enum_add(new)?);
+        return Ok(out);
+    }
+    let mut out = Vec::new();
+    for (i, val) in new.labels.iter().enumerate().rev() {
+        if old.labels.contains(val) {
+            continue;
+        }
+        let mut s = format!("ALTER TYPE {} ADD VALUE {}", new.name.get_fq_escaped_name(), escape_literal(val));
+        if let Some(next) = new.labels.get(i + 1) {
+            s += &format!(" BEFORE {}", escape_literal(next));
+        }
+        out.push(stmt(s, vec![]));
+    }
+    if (Enum { labels: new.labels.clone(), ..old.clone() }) != *new {
+        return Err(not_implemented(format!("unable to resolve the diff old={old:?} new={new:?}")));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +588,9 @@ struct IndexSqlVertexGenerator<'a> {
     // Whether hazards apply (a new table has no data).
     added_tables_by_name: &'a HashMap<String, Table>,
     tables_in_new_schema_by_name: &'a HashMap<String, Table>,
+    deleted_materialized_views_by_name: &'a HashMap<String, MaterializedView>,
+    added_materialized_views_by_name: &'a HashMap<String, MaterializedView>,
+    materialized_views_in_new_schema_by_name: &'a HashMap<String, MaterializedView>,
     // Renames made by the rename generator (old name -> unescaped new name).
     renames: &'a HashMap<String, String>,
 }
@@ -545,15 +598,27 @@ struct IndexSqlVertexGenerator<'a> {
 impl LegacySqlVertexGenerator<Index, OldAndNew<Index>> for IndexSqlVertexGenerator<'_> {
     fn add_stmts(&mut self, index: &Index) -> Res<Vec<Statement>> {
         let stmts = self.add_idx_stmts_with_hazards(index)?;
-        if self.added_tables_by_name.contains_key(&index.owning_rel_name.get_name()) {
+        let owner = index.owning_rel_name.get_name();
+        let added = if on_materialized_view(index) {
+            self.added_materialized_views_by_name.contains_key(&owner)
+        } else {
+            self.added_tables_by_name.contains_key(&owner)
+        };
+        if added {
             return Ok(strip_migration_hazards(stmts));
         }
         Ok(stmts)
     }
 
     fn delete_stmts(&mut self, index: &Index) -> Res<Vec<Statement>> {
-        // Dropped with its table.
-        if self.deleted_tables_by_name.contains_key(&index.owning_rel_name.get_name()) {
+        // Dropped with its table or materialized view.
+        let owner = index.owning_rel_name.get_name();
+        let dropped = if on_materialized_view(index) {
+            self.deleted_materialized_views_by_name.contains_key(&owner)
+        } else {
+            self.deleted_tables_by_name.contains_key(&owner)
+        };
+        if dropped {
             return Ok(vec![]);
         }
         if let Some(c) = &index.constraint {
@@ -597,7 +662,7 @@ impl LegacySqlVertexGenerator<Index, OldAndNew<Index>> for IndexSqlVertexGenerat
         Ok(vec![
             // Rename the old version of the index (if any) before the new one is added.
             run_after(&id, &build_rename_conflicting_index_vertex_id(&index.get_schema_qualified_name(), DIFF_TYPE_ADD_ALTER)),
-            run_after(&id, &build_table_vertex_id(&index.owning_rel_name, DIFF_TYPE_ADD_ALTER)),
+            run_after(&id, &build_owner_vertex_id(index, DIFF_TYPE_ADD_ALTER)),
         ])
     }
 
@@ -606,7 +671,7 @@ impl LegacySqlVertexGenerator<Index, OldAndNew<Index>> for IndexSqlVertexGenerat
         let mut deps = vec![
             // Drop the index after it has been renamed.
             run_after(&id, &build_rename_conflicting_index_vertex_id(&index.get_schema_qualified_name(), DIFF_TYPE_ADD_ALTER)),
-            run_after(&id, &build_table_vertex_id(&index.owning_rel_name, DIFF_TYPE_DELETE)),
+            run_after(&id, &build_owner_vertex_id(index, DIFF_TYPE_DELETE)),
         ];
         deps.extend(self.add_deps_on_relation_add_alter_if_necessary(index));
         Ok(deps)
@@ -628,6 +693,12 @@ impl IndexSqlVertexGenerator<'_> {
     }
 
     fn add_deps_on_relation_add_alter_if_necessary(&self, index: &Index) -> Vec<Dependency> {
+        if on_materialized_view(index) {
+            if !self.materialized_views_in_new_schema_by_name.contains_key(&index.owning_rel_name.get_name()) {
+                return vec![];
+            }
+            return vec![run_before(&self.get_sql_vertex_id(index, DIFF_TYPE_DELETE), &build_owner_vertex_id(index, DIFF_TYPE_ADD_ALTER))];
+        }
         let Some(parent_table) = self.tables_in_new_schema_by_name.get(&index.owning_rel_name.get_name()) else {
             // The table is deleted: no alters to come before.
             return vec![];
@@ -644,6 +715,18 @@ impl IndexSqlVertexGenerator<'_> {
             return deps;
         }
         vec![]
+    }
+}
+
+fn on_materialized_view(index: &Index) -> bool {
+    index.owning_rel_kind == "m"
+}
+
+fn build_owner_vertex_id(index: &Index, diff_type: &str) -> String {
+    if on_materialized_view(index) {
+        build_materialized_view_vertex_id(&index.owning_rel_name, diff_type)
+    } else {
+        build_table_vertex_id(&index.owning_rel_name, diff_type)
     }
 }
 
@@ -1125,6 +1208,50 @@ fn build_function_vertex_id(name: &SchemaQualifiedName, diff_type: &str) -> Stri
     build_schema_obj_vertex_id("function", &name.get_fq_escaped_name(), diff_type)
 }
 
+struct ProcedureSqlVertexGenerator<'a> {
+    new_schema: &'a Schema,
+}
+
+impl ProcedureSqlVertexGenerator<'_> {
+    fn after_all(&self, id: &str) -> Vec<Dependency> {
+        self.new_schema.tables.iter().map(|t| build_table_vertex_id(&t.name, DIFF_TYPE_ADD_ALTER))
+            .chain(self.new_schema.functions.iter().map(|f| build_function_vertex_id(&f.name, DIFF_TYPE_ADD_ALTER)))
+            .chain(self.new_schema.sequences.iter().map(|s| build_sequence_vertex_id(&s.name, DIFF_TYPE_ADD_ALTER)))
+            .map(|other| run_after(id, &other))
+            .collect()
+    }
+}
+
+fn build_procedure_vertex_id(name: &SchemaQualifiedName, diff_type: &str) -> String {
+    build_schema_obj_vertex_id("procedure", &name.get_fq_escaped_name(), diff_type)
+}
+
+impl SqlVertexGenerator<Procedure, OldAndNew<Procedure>> for ProcedureSqlVertexGenerator<'_> {
+    fn add(&mut self, p: &Procedure) -> Res<PartialSqlGraph> {
+        let id = build_procedure_vertex_id(&p.name, DIFF_TYPE_ADD_ALTER);
+        let dependencies = self.after_all(&id);
+        let hazards = vec![hazard(HAZARD_HAS_UNTRACKABLE_DEPENDENCIES, "Dependencies of procedures are not tracked by Postgres. As a result, we cannot guarantee that this procedure's dependencies are ordered properly relative to this statement. For adds, this means you need to ensure that all objects this function depends on are added before this statement.")];
+        Ok(PartialSqlGraph { vertices: vec![SqlVertex { id, priority: PRIORITY_SOONER, statements: vec![stmt(p.def.clone(), hazards)] }], dependencies })
+    }
+
+    fn delete(&mut self, p: &Procedure) -> Res<PartialSqlGraph> {
+        let id = build_procedure_vertex_id(&p.name, DIFF_TYPE_DELETE);
+        let dependencies = self.after_all(&id);
+        let hazards = vec![hazard(HAZARD_HAS_UNTRACKABLE_DEPENDENCIES, "Dependencies of procedures are not tracked by Postgres. As a result, we cannot guarantee that this procedure's dependencies are ordered properly relative to this statement. For drops, this means you need to ensure that all objects this function depends on are dropped after this statement.")];
+        Ok(PartialSqlGraph {
+            vertices: vec![SqlVertex { id, priority: PRIORITY_LATER, statements: vec![stmt(format!("DROP PROCEDURE {}", p.name.get_fq_escaped_name()), hazards)] }],
+            dependencies,
+        })
+    }
+
+    fn alter(&mut self, d: &OldAndNew<Procedure>) -> Res<PartialSqlGraph> {
+        if d.old == d.new {
+            return Ok(PartialSqlGraph::default());
+        }
+        self.add(&d.new)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Triggers
 
@@ -1250,6 +1377,58 @@ pub fn view_alter(d: &OldAndNew<View>) -> Res<PartialSqlGraph> {
 
 fn build_view_vertex_id(name: &SchemaQualifiedName, diff_type: &str) -> String {
     build_schema_obj_vertex_id("view", &name.get_fq_escaped_name(), diff_type)
+}
+
+struct MaterializedViewSqlGenerator;
+
+fn build_materialized_view_vertex_id(name: &SchemaQualifiedName, diff_type: &str) -> String {
+    build_schema_obj_vertex_id("materialized_view", &name.get_fq_escaped_name(), diff_type)
+}
+
+impl SqlVertexGenerator<MaterializedView, OldAndNew<MaterializedView>> for MaterializedViewSqlGenerator {
+    fn add(&mut self, v: &MaterializedView) -> Res<PartialSqlGraph> {
+        let mut sb = format!("CREATE MATERIALIZED VIEW {}", v.name.get_fq_escaped_name());
+        if !v.options.is_empty() {
+            let kvs: Vec<String> = v.options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            sb += &format!(" WITH ({})", kvs.join(", "));
+        }
+        if !v.tablespace.is_empty() {
+            sb += &format!(" TABLESPACE {}", escape_identifier(&v.tablespace));
+        }
+        sb += " AS\n";
+        sb += v.view_definition.trim_end_matches([';', ' ', '\n', '\t']);
+        sb += "\nWITH NO DATA";
+
+        let id = build_materialized_view_vertex_id(&v.name, DIFF_TYPE_ADD_ALTER);
+        let mut deps = vec![run_after(&id, &build_materialized_view_vertex_id(&v.name, DIFF_TYPE_DELETE))];
+        for t in &v.table_dependencies {
+            deps.push(run_after(&id, &build_table_vertex_id(&t.name, DIFF_TYPE_DELETE)));
+            deps.push(run_after(&id, &build_table_vertex_id(&t.name, DIFF_TYPE_ADD_ALTER)));
+        }
+        Ok(PartialSqlGraph { vertices: vec![SqlVertex { id, priority: PRIORITY_SOONER, statements: vec![stmt(sb, vec![])] }], dependencies: deps })
+    }
+
+    fn delete(&mut self, v: &MaterializedView) -> Res<PartialSqlGraph> {
+        let id = build_materialized_view_vertex_id(&v.name, DIFF_TYPE_DELETE);
+        let mut deps = Vec::new();
+        for t in &v.table_dependencies {
+            deps.push(run_before(&id, &build_table_vertex_id(&t.name, DIFF_TYPE_DELETE)));
+            deps.push(run_before(&id, &build_table_vertex_id(&t.name, DIFF_TYPE_ADD_ALTER)));
+        }
+        let ddl = format!("DROP MATERIALIZED VIEW {}", v.name.get_fq_escaped_name());
+        Ok(PartialSqlGraph { vertices: vec![SqlVertex { id, priority: PRIORITY_LATER, statements: vec![stmt(ddl, vec![])] }], dependencies: deps })
+    }
+
+    fn alter(&mut self, d: &OldAndNew<MaterializedView>) -> Res<PartialSqlGraph> {
+        materialized_view_alter(d)
+    }
+}
+
+pub fn materialized_view_alter(d: &OldAndNew<MaterializedView>) -> Res<PartialSqlGraph> {
+    if d.old != d.new {
+        return Err(Error { msg: "not implemented".into(), not_implemented: true });
+    }
+    Ok(PartialSqlGraph::default())
 }
 
 // ---------------------------------------------------------------------------

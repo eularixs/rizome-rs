@@ -3,8 +3,8 @@
 //! altered or recreated between two schemas.
 
 use super::graph::LegacySqlVertexGenerator;
-use super::schema::{CheckConstraint, Column, Extension, ForeignKeyConstraint, Function, Index, NamedSchema, Object, Schema, Sequence, Table, Trigger, View};
-use super::sql_generator::{view_alter, ForeignKeyConstraintSqlVertexGenerator};
+use super::schema::{CheckConstraint, Column, Enum, Extension, ForeignKeyConstraint, Function, Index, MaterializedView, NamedSchema, Object, Procedure, Schema, Sequence, Table, TableDependency, Trigger, View};
+use super::sql_generator::{materialized_view_alter, view_alter, ForeignKeyConstraintSqlVertexGenerator};
 use super::{err, Res};
 use std::collections::HashMap;
 
@@ -84,6 +84,9 @@ pub struct SchemaDiff {
     pub new: Schema,
     pub named_schema_diffs: ListDiff<NamedSchema, OldAndNew<NamedSchema>>,
     pub extension_diffs: ListDiff<Extension, OldAndNew<Extension>>,
+    pub enum_diffs: ListDiff<Enum, OldAndNew<Enum>>,
+    pub procedure_diffs: ListDiff<Procedure, OldAndNew<Procedure>>,
+    pub materialized_view_diffs: ListDiff<MaterializedView, OldAndNew<MaterializedView>>,
     pub table_diffs: ListDiff<Table, TableDiff>,
     pub index_diffs: ListDiff<Index, OldAndNew<Index>>,
     pub foreign_key_constraint_diffs: ListDiff<ForeignKeyConstraint, OldAndNew<ForeignKeyConstraint>>,
@@ -181,11 +184,22 @@ pub fn build_schema_diff(old: Schema, new: Schema) -> Res<SchemaDiff> {
     let view_diffs = diff_lists(&old.views, &new.views, |o, n, _, _| build_view_diff(&deleted_tables_by_name, &table_diffs_by_name, o, n))
         .map_err(|e| e.wrap("diffing views"))?;
 
+    let enum_diffs = diff_lists(&old.enums, &new.enums, |o, n, _, _| Ok(Some(old_and_new(o, n))))
+        .map_err(|e| e.wrap("diffing enums"))?;
+    let procedure_diffs = diff_lists(&old.procedures, &new.procedures, |o, n, _, _| Ok(Some(old_and_new(o, n))))
+        .map_err(|e| e.wrap("diffing procedures"))?;
+    let materialized_view_diffs = diff_lists(&old.materialized_views, &new.materialized_views, |o, n, _, _| {
+        build_materialized_view_diff(&deleted_tables_by_name, &table_diffs_by_name, o, n)
+    }).map_err(|e| e.wrap("diffing materialized views"))?;
+
     Ok(SchemaDiff {
         old,
         new,
         named_schema_diffs,
         extension_diffs,
+        enum_diffs,
+        procedure_diffs,
+        materialized_view_diffs,
         table_diffs,
         index_diffs,
         foreign_key_constraint_diffs,
@@ -236,7 +250,7 @@ fn build_index_diff(new_tables: &HashMap<String, Table>, added_tables: &HashMap<
 /// Whether the index's table is partitioned: never, since partitioned tables
 /// are refused, but the table must exist in the new schema.
 pub fn is_index_on_partitioned_table(new_tables: &HashMap<String, Table>, index: &Index) -> Res<bool> {
-    if !new_tables.contains_key(&index.owning_rel_name.get_name()) {
+    if index.owning_rel_kind != "m" && !new_tables.contains_key(&index.owning_rel_name.get_name()) {
         return Err(err(format!("could not find table in new schema with name {}", index.owning_rel_name.get_name())));
     }
     Ok(false)
@@ -262,18 +276,8 @@ fn build_foreign_key_constraint_diff(fsg: &mut ForeignKeyConstraintSqlVertexGene
 fn build_view_diff(deleted_tables: &HashMap<String, Table>, table_diffs: &HashMap<String, &TableDiff>, old: &View, new: &View) -> Res<Option<OldAndNew<View>>> {
     // Always recreate the view if a table or column it depends on is
     // deleted or recreated.
-    for t in &old.table_dependencies {
-        if deleted_tables.contains_key(&t.get_name()) {
-            return Ok(None);
-        }
-        let Some(td) = table_diffs.get(&t.get_name()) else {
-            let mut have: Vec<&String> = table_diffs.keys().collect();
-            have.sort();
-            return Err(err(format!("processing view table dependencies: expected a table diff to exist for {:?}. have=\n{have:?}", t.get_name())));
-        };
-        if t.columns.iter().any(|c| td.columns_diff.deletes.iter().any(|d| &d.name == c)) {
-            return Ok(None);
-        }
+    if dependency_recreated(deleted_tables, table_diffs, &old.table_dependencies, "view")? {
+        return Ok(None);
     }
     // Recreate if the view SQL generator cannot alter the view.
     let d = old_and_new(old, new);
@@ -282,6 +286,39 @@ fn build_view_diff(deleted_tables: &HashMap<String, Table>, table_diffs: &HashMa
             return Ok(None);
         }
         return Err(e.wrap("generating view alter statements"));
+    }
+    Ok(Some(d))
+}
+
+fn dependency_recreated(deleted_tables: &HashMap<String, Table>, table_diffs: &HashMap<String, &TableDiff>,
+    dependencies: &[TableDependency], what: &str) -> Res<bool> {
+    for t in dependencies {
+        if deleted_tables.contains_key(&t.get_name()) {
+            return Ok(true);
+        }
+        let Some(td) = table_diffs.get(&t.get_name()) else {
+            let mut have: Vec<&String> = table_diffs.keys().collect();
+            have.sort();
+            return Err(err(format!("processing {what} table dependencies: expected a table diff to exist for {:?}. have=\n{have:?}", t.get_name())));
+        };
+        if t.columns.iter().any(|c| td.columns_diff.deletes.iter().any(|d| &d.name == c)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn build_materialized_view_diff(deleted_tables: &HashMap<String, Table>, table_diffs: &HashMap<String, &TableDiff>,
+    old: &MaterializedView, new: &MaterializedView) -> Res<Option<OldAndNew<MaterializedView>>> {
+    if dependency_recreated(deleted_tables, table_diffs, &old.table_dependencies, "materialized view")? {
+        return Ok(None);
+    }
+    let d = old_and_new(old, new);
+    if let Err(e) = materialized_view_alter(&d) {
+        if e.not_implemented {
+            return Ok(None);
+        }
+        return Err(e.wrap("generating materialized view alter statements"));
     }
     Ok(Some(d))
 }

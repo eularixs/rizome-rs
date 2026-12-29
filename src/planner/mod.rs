@@ -4,9 +4,9 @@
 //! Those three options are fixed here. Statement timeouts and the current
 //! schema hash are not ported (rizome reads only DDL and hazards).
 //!
-//! Object kinds rizome never creates (enums, procedures, materialized views,
-//! policies and row level security, table privileges, partitioned tables and
-//! partitions) are not ported: reading a schema that holds any of them fails.
+//! Object kinds rizome never creates (policies and row level security, table
+//! privileges, partitioned tables and partitions) are not ported: reading a
+//! schema that holds any of them fails.
 
 mod diff;
 mod graph;
@@ -16,7 +16,7 @@ mod sql_generator;
 use crate::db::{self, PgPool};
 use std::fmt;
 
-pub use schema::escape_identifier;
+pub use schema::{escape_identifier, escape_literal};
 
 /// A planner error. not_implemented marks pg-schema-diff's ErrNotImplemented,
 /// which some diffs turn into "recreate the object".
