@@ -173,8 +173,7 @@ fn attr(t: &[Tok], (from, to): (usize, usize), name: &str) -> Option<Attr> {
         start -= 1;
     }
     let mut stop = at + 2;
-    let next_attr = |i: usize| i > at + 2 && t.get(i + 1).is_some_and(|n| n.is("="));
-    while stop < to && !(depth == 0 && (matches!(t[stop].kind, Kind::Comment | Kind::Newline) || next_attr(stop))) {
+    while stop < to && !(depth == 0 && matches!(t[stop].kind, Kind::Comment | Kind::Newline)) {
         depth += t[stop].bracket();
         stop += 1;
     }
@@ -207,6 +206,11 @@ fn restore(src: &str, old: &str, name: &str, revision: i64) -> Option<String> {
     let mut t = tokens(src);
     let was = tokens(old);
     let was_body = body(&was, name)?;
+    let (from, to) = body(&t, name)?;
+    if !t[from..to].iter().any(|x| x.text.contains('\n')) {
+        t.insert(to, tok(Kind::Newline, "\n"));
+        t.insert(from, tok(Kind::Newline, "\n"));
+    }
     for key in ["extends", "features", "nodes", "exclude"] {
         match attr(&was, was_body, key) {
             Some(a) => set(&mut t, name, key, was[a.expr.0..a.expr.1].to_vec())?,

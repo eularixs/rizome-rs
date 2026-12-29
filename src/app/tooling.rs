@@ -367,12 +367,14 @@ fn agents_md(path: &Path, body: &str) -> File {
     let section = format!("{AGENTS_BEGIN}\n{body}{AGENTS_END}\n");
     let text = match std::fs::read_to_string(path) {
         Err(_) => section,
-        Ok(t) => match (t.find(AGENTS_BEGIN), t.find(AGENTS_END)) {
-            (Some(i), Some(j)) => {
-                let section = keep_local(section.trim_end_matches('\n').to_string(), t.get(i..j + AGENTS_END.len()).unwrap_or_default());
-                format!("{}{section}{}", &t[..i], &t[j + AGENTS_END.len()..])
+        Ok(t) => match t.find(AGENTS_BEGIN).and_then(|i| Some((i, i + t[i..].find(AGENTS_END)?))) {
+            Some((first, end)) => {
+                let i = t[..end].rfind(AGENTS_BEGIN).unwrap_or(first);
+                let j = end + AGENTS_END.len();
+                let section = keep_local(section.trim_end_matches('\n').to_string(), &t[i..j]);
+                format!("{}{section}{}", &t[..i], &t[j..])
             }
-            _ => format!("{}\n\n{section}", t.trim_end_matches('\n')),
+            None => format!("{}\n\n{section}", t.trim_end_matches('\n')),
         },
     };
     File { path: path_str(path), content: text, overwrite: true }

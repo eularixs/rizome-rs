@@ -176,6 +176,40 @@ fn profile_rollback() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+#[ignore]
+fn profile_rollback_one_line_block() {
+    let dir = folder("oneline");
+    git(&dir, &["init", "-q"]);
+    let p = init(&dir, Default::default());
+    put(&dir, "profiles/main.profile", "profile \"main\" {\n  revision = 1\n  features = [\"core\"]\n}\n");
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "p"]);
+    put(&dir, "profiles/main.profile", "# keep me\nprofile \"main\" { revision = 7 } # one line\n");
+    let p = { drop(p); app::open(&dir, false).unwrap() };
+    p.rollback_profile("main", 1).unwrap();
+    assert_eq!(get(dir.join("profiles/main.profile")), "# keep me\nprofile \"main\" {\n  revision = 8\n  features = [\"core\"]\n} # one line\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore]
+fn skills_update_end_marker_first() {
+    let dir = folder("markers");
+    let p = init(&dir, Default::default());
+    let mine = "a\n<!-- rizome:end -->\nb\n<!-- rizome:begin -->\nc\n";
+    put(&dir, "AGENTS.md", mine);
+    let mut first = String::new();
+    for run in 0..2 {
+        assert_eq!(p.update_skills(&["codex".into()]).unwrap().written.len(), 1);
+        let text = get(dir.join("AGENTS.md"));
+        assert!(text.starts_with(&format!("{mine}\n<!-- rizome:begin -->\n")) && text.ends_with("<!-- rizome:end -->\n"), "run {run}:\n{text}");
+        assert!(run == 0 || text == first, "second run changed the file:\n{text}");
+        first = text;
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 #[ignore]
 async fn matrix_and_feature() {
