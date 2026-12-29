@@ -16,6 +16,8 @@ fn kind_order(k: Kind) -> i32 {
         Kind::View | Kind::Matview => 3,
         Kind::Index | Kind::Procedure => 4,
         Kind::Trigger => 5,
+        Kind::Policy => 6,
+        Kind::Publication => 7,
         _ => 0,
     }
 }
@@ -35,6 +37,16 @@ pub async fn build(db: &PgPool, s: &Schema) -> Errors {
     };
     if let Err(e) = db::raw_sql("SET check_function_bodies = off").execute(&mut *conn).await {
         return vec![Error::msg(CODE_SCRATCH, e.to_string())];
+    }
+    // Grantees and policy roles are created on the scratch server (roles are
+    // cluster-wide); never on a target.
+    let roles: BTreeSet<&String> = s.grants.iter().flat_map(|g| g.grant.iter().flat_map(|g| &g.roles))
+        .chain(s.nodes.values().flat_map(|n| &n.roles)).collect();
+    for r in roles {
+        let q = format!("DO $r$ BEGIN CREATE ROLE {} NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $r$", quote_ident(r));
+        if let Err(e) = db::raw_sql(&q).execute(&mut *conn).await {
+            return vec![Error::msg(CODE_SCRATCH, format!("create role {r} on scratch: {e}"))];
+        }
     }
     let mut pending: Vec<&Statement> = s.statements.iter().collect();
     pending.sort_by_key(|st| kind_order(st.nodes[0].kind)); // stable
@@ -57,18 +69,10 @@ pub async fn build(db: &PgPool, s: &Schema) -> Errors {
         pending = next;
     }
     let mut errs: Errors = pending.iter().map(|st| statement_error(st, failures[index(st)].as_ref().unwrap())).collect();
-    if !errs.is_empty() || s.grants.is_empty() {
+    if !errs.is_empty() {
         return errs;
     }
-    // Privileges last: every object exists now. Grantees are created on the
-    // scratch server (roles are cluster-wide); never on a target.
-    let roles: BTreeSet<&String> = s.grants.iter().flat_map(|g| g.grant.as_ref().unwrap().roles.iter()).collect();
-    for r in roles {
-        let q = format!("DO $r$ BEGIN CREATE ROLE {} NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $r$", quote_ident(r));
-        if let Err(e) = db::raw_sql(&q).execute(&mut *conn).await {
-            return vec![Error::msg(CODE_SCRATCH, format!("create role {r} on scratch: {e}"))];
-        }
-    }
+    // Privileges and row level security last: every object exists now.
     for g in &s.grants {
         if let Err(e) = db::raw_sql(&g.sql).execute(&mut *conn).await {
             let mut e = statement_error(g, &e);

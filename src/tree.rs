@@ -187,9 +187,29 @@ fn go_q(v: Option<&serde_json::Value>) -> String {
     }
 }
 
+const SECURITY_KEYS: [&str; 4] = ["acl", "column_acl", "sequence_acl", "rls"];
+
+pub fn only_security(a: Option<&TreeNode>, b: Option<&TreeNode>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return false };
+    if matches!(a.kind, Kind::Function | Kind::Procedure) {
+        return false;
+    }
+    let strip = |n: &TreeNode| {
+        let mut m: serde_json::Map<String, serde_json::Value> = serde_json::from_str(n.def_str()).unwrap_or_default();
+        for k in SECURITY_KEYS {
+            m.remove(k);
+        }
+        m
+    };
+    a.def_str() != b.def_str() && strip(a) == strip(b)
+}
+
 fn describe(k: Kind, a: &TreeNode, b: &TreeNode) -> String {
     let x: serde_json::Map<String, serde_json::Value> = serde_json::from_str(a.def_str()).unwrap_or_default();
     let y: serde_json::Map<String, serde_json::Value> = serde_json::from_str(b.def_str()).unwrap_or_default();
+    if only_security(Some(a), Some(b)) {
+        return if x.get("rls") != y.get("rls") { "row level security changed".into() } else { "privileges changed".into() };
+    }
     let mut parts = Vec::new();
     if k == Kind::Column {
         if x.get("type") != y.get("type") {

@@ -25,9 +25,11 @@ pub enum Kind {
     Sequence,
     Matview,
     Procedure,
+    Policy,
+    Publication,
 }
 
-pub const KINDS: [Kind; 15] = [
+pub const KINDS: [Kind; 17] = [
     Kind::Schema,
     Kind::Extension,
     Kind::Table,
@@ -43,6 +45,8 @@ pub const KINDS: [Kind; 15] = [
     Kind::Sequence,
     Kind::Matview,
     Kind::Procedure,
+    Kind::Policy,
+    Kind::Publication,
 ];
 
 impl Kind {
@@ -63,6 +67,8 @@ impl Kind {
             Kind::Sequence => "sequence",
             Kind::Matview => "matview",
             Kind::Procedure => "procedure",
+            Kind::Policy => "policy",
+            Kind::Publication => "publication",
         }
     }
 
@@ -158,6 +164,7 @@ pub struct Node {
     pub requires: Vec<Requirement>,
     pub gates: Vec<Requirement>,
     pub renamed_from: String,
+    pub roles: Vec<String>,
 
     /// Index of the statement that creates this node in Schema::statements.
     pub stmt: usize,
@@ -179,6 +186,7 @@ impl Node {
             requires: Vec::new(),
             gates: Vec::new(),
             renamed_from: String::new(),
+            roles: Vec::new(),
             stmt: 0,
         }
     }
@@ -199,12 +207,13 @@ pub struct Grant {
     pub targets: Vec<String>, // node IDs
     pub roles: Vec<String>,   // grantees other than PUBLIC
     pub revoke: bool,
+    pub rls: String,
 }
 
 /// Builds a node ID: kind:schema.object(.sub).
 pub fn id(k: Kind, schema: &str, name: &str, sub: &str) -> String {
-    if k == Kind::Schema {
-        return format!("schema:{name}");
+    if k == Kind::Schema || k == Kind::Publication {
+        return format!("{}:{name}", k.as_str());
     }
     let mut id = format!("{}:{}.{}", k.as_str(), schema, name);
     if !sub.is_empty() {
@@ -215,12 +224,12 @@ pub fn id(k: Kind, schema: &str, name: &str, sub: &str) -> String {
 }
 
 static ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([a-z]+):([^.\s]+)\.([^\s]+)$").unwrap());
-static SCHEMA_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^schema:[^.\s]+$").unwrap());
+static SCHEMA_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(schema|publication):[^.\s]+$").unwrap());
 
 /// Validates a node ID and returns its kind.
 pub fn parse_id(id: &str) -> Option<Kind> {
-    if SCHEMA_ID_RE.is_match(id) {
-        return Some(Kind::Schema);
+    if let Some(m) = SCHEMA_ID_RE.captures(id) {
+        return Kind::parse(&m[1]);
     }
     let m = ID_RE.captures(id)?;
     Kind::parse(&m[1])

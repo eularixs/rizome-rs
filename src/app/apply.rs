@@ -220,15 +220,46 @@ impl Project {
         r
     }
 
-    async fn plan_on(&self, t: &Target, o: &PlanOptions, d: Desired) -> Result<PlanResult, Errors> {
+    pub(super) async fn plan_on(&self, t: &Target, o: &PlanOptions, d: Desired) -> Result<PlanResult, Errors> {
         let major = {
             let mut c = t.db.acquire().await.map_err(|e| target_down(e.to_string(), ""))?;
             postgres::server_major(&mut c).await.map_err(|e| target_down(e.to_string(), ""))?
         };
         let (stored, ts) = t.read().await.map_err(|e| target_down(format!("read {}: {e}", postgres::STATE_SCHEMA), ""))?;
         let declared = |id: &str| stored.contains_key(id) || d.loaded.schema.nodes.contains_key(id);
-        let live = postgres::read_catalog(&t.db, Some(&declared)).await.map_err(|e| target_down(e.to_string(), ""))?;
-        let drift = state::drift(&stored, &postgres::live_hashes(&live), &postgres::parents(&live), &self.cfg.drift_ignore());
+        let renames = d.loaded.schema.renames();
+        let mut facts = postgres::TargetFacts { declared: postgres::managed_by(&d.loaded.schema), ..Default::default() };
+        let recorded = recorded_managed(&stored);
+        let mut managed = facts.declared.clone();
+        managed.extend(facts.declared.iter().filter_map(|k| {
+            let (aspect, id) = k.split_once(' ')?;
+            renames.get(id).map(|old| format!("{aspect} {old}"))
+        }));
+        managed.extend(recorded.iter().cloned());
+        let live = postgres::read_target(&t.db, Some(&declared), Some(&managed)).await.map_err(|e| target_down(e.to_string(), ""))?;
+        let seen = if managed == recorded {
+            None
+        } else {
+            Some(postgres::read_target(&t.db, Some(&declared), Some(&recorded)).await.map_err(|e| target_down(e.to_string(), ""))?)
+        };
+        let seen = seen.as_ref().unwrap_or(&live);
+        let ignore = self.cfg.drift_ignore();
+        let mut drift = state::drift(&stored, &postgres::live_hashes(seen), &postgres::parents(seen), &ignore);
+        let hashes = postgres::live_hashes(&live);
+        for id in live.policies.keys() {
+            if !stored.contains_key(id) && d.hashes.get(id).is_none_or(|h| h.is_empty()) && !state::ignored(id, &ignore)
+                && !drift.iter().any(|i| &i.node == id) {
+                drift.push(DriftItem { node: id.clone(), stored: "-".into(), live: hashes[id].clone() });
+            }
+        }
+        facts.defaults = postgres::default_grantees(&t.db).await.map_err(|e| target_down(e.to_string(), ""))?;
+        facts.unmanaged = live.unmanaged.clone();
+        for (id, old) in &renames {
+            if let Some(u) = live.unmanaged.get(old) {
+                facts.unmanaged.insert(id.clone(), u.clone());
+            }
+        }
+        facts.publications = live.publications.clone();
         let mut errors = Errors::new();
         if !o.force {
             for dr in &drift {
@@ -302,11 +333,17 @@ impl Project {
                 roles.entry(role.clone()).or_insert_with(|| g.pos.clone());
             }
         }
+        for id in d.hashes.keys() {
+            let Some(n) = d.loaded.schema.nodes.get(id) else { continue };
+            for role in &n.roles {
+                roles.entry(role.clone()).or_insert_with(|| n.pos.clone());
+            }
+        }
         for (role, pos) in &roles {
             let q = format!("SELECT 1 FROM pg_roles WHERE rolname = '{}'", role.replace('\'', "''"));
             if !matches!(t.requirement(&q).await, Ok(true)) {
                 errors.push(model::Error::new(CODE_REQUIREMENT, "", pos.clone(),
-                    format!("role {role} does not exist on the target (it is granted privileges)"),
+                    format!("role {role} does not exist on the target (it is granted privileges or named by a policy)"),
                     format!("create the role on the server (CREATE ROLE {role}); rizome does not manage roles")));
             }
         }
@@ -331,7 +368,7 @@ impl Project {
             }
         };
         drop(keep);
-        let plan = postgres::make_plan(&clone, &want, Some(&declared), &online(&d.loaded.schema), &d.loaded.schema.renames()).await;
+        let plan = postgres::make_plan(&clone, &want, Some(&declared), &online(&d.loaded.schema), &renames, &facts).await;
         clone.drop_db().await;
         want.drop_db().await;
         let plan = plan?;
@@ -457,9 +494,7 @@ impl Project {
     }
 
     async fn apply_on(&self, t: &Target, o: &PlanOptions, d: Desired, command: &str) -> Result<ApplyResult, Errors> {
-        let mut sess = t.lock().await.map_err(|e| {
-            if postgres::is_locked(&*e) { fail(CODE_LOCKED, e.to_string(), "wait for the other apply to finish") } else { target_down(e.to_string(), "") }
-        })?;
+        let mut sess = lock_target(t).await?;
         let r = self.apply_locked(t, &mut sess, o, d, command).await;
         sess.unlock().await;
         r
@@ -473,11 +508,21 @@ impl Project {
         if !res.plan.errors.is_empty() {
             return Ok(res);
         }
-        let d = &res.plan.desired;
+        if let Err(e) = self.execute(t, sess, &res.plan, command).await {
+            res.plan.errors.push(model::Error::new(CODE_APPLY_FAILED, "", Pos::default(), e.to_string(), "fix the cause, then rizome apply again"));
+            return Ok(res);
+        }
+        res.applied = true;
+        Ok(res)
+    }
+
+    pub(super) async fn execute(&self, t: &Target, sess: &mut postgres::Session, pr: &PlanResult, command: &str) -> postgres::Res<()> {
+        let d = &pr.desired;
         let stored = t.read().await.map(|(s, _)| s).unwrap_or_default();
         let mut rec = Record {
             hashes: d.hashes.clone(), version: d.version.clone(), snapshot: d.snapshot.clone(), actor: self.author(),
-            command: command.into(), from: res.plan.current.snapshot.clone(), plan_sql: res.plan.sql.clone(), ..Default::default()
+            command: command.into(), from: pr.current.snapshot.clone(), plan_sql: pr.sql.clone(),
+            managed: postgres::managed_by(&d.loaded.schema), ..Default::default()
         };
         rec.removed = stored.keys().filter(|id| d.hashes.get(*id).is_none_or(|h| h.is_empty())).cloned().collect();
         for (id, h) in &d.hashes {
@@ -486,14 +531,15 @@ impl Project {
             }
         }
         let declared = |id: &str| stored.contains_key(id) || d.loaded.schema.nodes.contains_key(id);
-        let plan = res.plan.plan.clone().unwrap_or_default();
-        if let Err(e) = sess.execute(&plan, &rec, Some(&declared)).await {
-            res.plan.errors.push(model::Error::new(CODE_APPLY_FAILED, "", Pos::default(), e.to_string(), "fix the cause, then rizome apply again"));
-            return Ok(res);
-        }
-        res.applied = true;
-        Ok(res)
+        let plan = pr.plan.clone().unwrap_or_default();
+        sess.execute(&plan, &rec, Some(&declared)).await
     }
+}
+
+pub(super) async fn lock_target(t: &Target) -> Result<postgres::Session, Errors> {
+    t.lock().await.map_err(|e| {
+        if postgres::is_locked(&*e) { fail(CODE_LOCKED, e.to_string(), "wait for the other apply to finish") } else { target_down(e.to_string(), "") }
+    })
 }
 
 use crate::model::Pos;

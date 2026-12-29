@@ -49,7 +49,7 @@ pub async fn analyze(db: &TempDB, s: &Schema) -> Result<Analysis, Errors> {
         code: graph::CODE_CYCLE.into(), msg: e.to_string(), fix: "break the cycle; one of these nodes must not use the next".into(), ..Default::default()
     }])?;
     let hashes = cat.graph.compute();
-    let mut warnings = Errors::new();
+    let mut warnings = cat.sequence_warnings(s);
     for (id, f) in &cat.functions {
         let Some(src) = s.nodes.get(id) else { continue };
         if f.lang == "sql" {

@@ -79,7 +79,7 @@ pub struct Resolution {
     #[serde(serialize_with = "nil_vec")]
     pub left_out: Vec<LeftOut>,
     #[serde(rename = "behavioural_left_out", skip_serializing_if = "Vec::is_empty")]
-    pub behavioural: Vec<LeftOut>, // triggers (FN-7)
+    pub behavioural: Vec<LeftOut>, // triggers (FN-7) and policies
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<LeftOut>, // explicitly selected but cannot ship
 }
@@ -174,7 +174,7 @@ pub fn resolve(name: &str, all: &Profiles, t: &Tree) -> Result<(Resolution, Erro
             continue;
         }
         let lo = LeftOut { node: id.clone(), reason: reason.get(id).cloned().unwrap_or_default() };
-        if t.nodes[id].kind == Kind::Trigger {
+        if matches!(t.nodes[id].kind, Kind::Trigger | Kind::Policy) {
             r.behavioural.push(lo.clone());
         }
         r.left_out.push(lo);

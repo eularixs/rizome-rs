@@ -2,7 +2,9 @@
 //! Postgres's own pg_get_* functions on both sides, which is what makes
 //! source files and live catalogs hash the same (GR-5).
 
-use super::{Res, STATE_SCHEMA, TOOLS_SCHEMA};
+use super::privileges::{acl_list, non_default, read_privileges};
+use super::publications::{read_publications, strings};
+use super::{policies, Managed, Policy, Privileges, Publication, Res, STATE_SCHEMA, TOOLS_SCHEMA};
 use crate::db::{self, PgConnection, PgPool, PgRow, Row};
 use crate::gojson::J;
 use crate::graph::{self, Graph};
@@ -23,6 +25,10 @@ pub struct Catalog {
     pub domains: BTreeMap<String, Domain>,
     pub sequences: BTreeMap<String, Sequence>,
     pub matviews: BTreeMap<String, View>,
+    pub policies: BTreeMap<String, Policy>,
+    pub privs: BTreeMap<String, Privileges>,
+    pub unmanaged: BTreeMap<String, Privileges>,
+    pub publications: BTreeMap<String, Publication>,
     pub major: i32,
     pub(crate) oids: HashMap<ObjKey, String>, // catalog object -> node ID
 }
@@ -34,6 +40,7 @@ pub struct Table {
     pub schema: String,
     pub name: String,
     pub options: String,
+    pub rls: String,
     pub columns: Vec<Column>,
     pub constraints: Vec<Constraint>, // table-level constraint and fk nodes
 }
@@ -178,7 +185,7 @@ pub(crate) struct ObjKey {
     pub sub: i32,
 }
 
-fn key(class: &str, oid: i64, sub: i32) -> ObjKey {
+pub(super) fn key(class: &str, oid: i64, sub: i32) -> ObjKey {
     ObjKey { class: class.to_string(), oid, sub }
 }
 
@@ -198,23 +205,27 @@ pub type Declared<'a> = Option<&'a (dyn Fn(&str) -> bool + Sync)>;
 
 /// Reads every user object from db.
 pub async fn read_catalog(db: &PgPool, declared: Declared<'_>) -> Res<Catalog> {
+    read_target(db, declared, None).await
+}
+
+pub async fn read_target(db: &PgPool, declared: Declared<'_>, managed: Option<&Managed>) -> Res<Catalog> {
     let mut conn = db.acquire().await?;
     // Unqualified names in pg_get_* output depend on search_path; pin it.
     db::raw_sql("SET search_path = public").execute(&mut *conn).await?;
-    read(&mut conn, declared).await
+    read(&mut conn, declared, managed).await
 }
 
 /// Reads the catalog inside a transaction (sees its changes).
-pub async fn read_catalog_tx(tx: &mut PgConnection, declared: Declared<'_>) -> Res<Catalog> {
+pub async fn read_catalog_tx(tx: &mut PgConnection, declared: Declared<'_>, managed: Option<&Managed>) -> Res<Catalog> {
     db::raw_sql("SET LOCAL search_path = public").execute(&mut *tx).await?;
-    read(tx, declared).await
+    read(tx, declared, managed).await
 }
 
-async fn rows(conn: &mut PgConnection, q: &str) -> Res<Vec<PgRow>> {
+pub(super) async fn rows(conn: &mut PgConnection, q: &str) -> Res<Vec<PgRow>> {
     db::query(q).fetch_all(&mut *conn).await.map_err(|e| format!("read catalog: {e}").into())
 }
 
-async fn read(conn: &mut PgConnection, declared: Declared<'_>) -> Res<Catalog> {
+async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&Managed>) -> Res<Catalog> {
     let us = user_schemas();
     let mut c = Catalog::default();
     let v: i32 = db::query_scalar("SELECT current_setting('server_version_num')::int").fetch_one(&mut *conn).await?;
@@ -242,7 +253,8 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>) -> Res<Catalog> {
 
     // Tables and views.
     let mut rel_oid: HashMap<i64, String> = HashMap::new();
-    for r in rows(conn, &format!("SELECT c.oid::bigint, c.relkind::text, n.nspname, c.relname, coalesce(array_to_string(c.reloptions, ','), '')
+    for r in rows(conn, &format!("SELECT c.oid::bigint, c.relkind::text, n.nspname, c.relname, coalesce(array_to_string(c.reloptions, ','), ''),
+        c.relrowsecurity, c.relforcerowsecurity
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE c.relkind IN ('r', 'v', 'm') AND NOT c.relispartition AND {us} AND {}
         ORDER BY 3, 4", not_ext_member("pg_class", "c.oid"))).await? {
@@ -250,7 +262,8 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>) -> Res<Catalog> {
             (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?, r.try_get(4)?);
         if kind == "r" {
             let id = model::id(Kind::Table, &schema, &name, "");
-            c.tables.insert(id.clone(), Table { id: id.clone(), schema, name, options: opts, ..Default::default() });
+            let rls = policies::rls_state(r.try_get(5)?, r.try_get(6)?);
+            c.tables.insert(id.clone(), Table { id: id.clone(), schema, name, options: opts, rls, ..Default::default() });
             rel_oid.insert(oid, id);
         } else {
             let (k, views) = if kind == "v" { (Kind::View, &mut c.views) } else { (Kind::Matview, &mut c.matviews) };
@@ -369,16 +382,12 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>) -> Res<Catalog> {
         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l ON l.oid = p.prolang
         WHERE p.prokind IN ('f', 'p') AND NOT EXISTS (SELECT 1 FROM pg_depend i WHERE i.classid = 'pg_proc'::regclass AND i.objid = p.oid AND i.deptype = 'i')
           AND {us} AND {}
-        ORDER BY 2, 3, 4", acl_list("coalesce(p.proacl, acldefault('f', p.proowner))"), acl_list("acldefault('f', p.proowner)"),
-        not_ext_member("pg_proc", "p.oid"))).await? {
+        ORDER BY 2, 3, 4", acl_list("coalesce(p.proacl, acldefault('f', p.proowner))", "p.proowner"),
+        acl_list("acldefault('f', p.proowner)", "p.proowner"), not_ext_member("pg_proc", "p.oid"))).await? {
         let (schema, name, args, def_acl): (String, String, String, String) = (r.try_get(1)?, r.try_get(2)?, r.try_get(3)?, r.try_get(7)?);
         let mut f = Function { oid: r.try_get(0)?, def: r.try_get(4)?, result: r.try_get(5)?, acl: r.try_get(6)?, lang: r.try_get(8)?,
             body: r.try_get(9)?, ..Default::default() };
-        if f.acl == def_acl {
-            f.acl = String::new(); // default privileges (EXECUTE to PUBLIC)
-        } else if f.acl.is_empty() {
-            f.acl = ACL_NONE.into(); // everything revoked
-        }
+        f.acl = non_default(f.acl, &def_acl);
         let kind = if r.try_get::<String, _>(10)? == "p" { Kind::Procedure } else { Kind::Function };
         f.id = model::id(kind, &schema, &format!("{name}({args})"), "");
         c.oids.insert(key("pg_proc", f.oid, 0), f.id.clone());
@@ -468,6 +477,11 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>) -> Res<Catalog> {
         }
     }
 
+    policies::read_policies(&mut c, conn, &rel_oid, managed).await?;
+    read_privileges(&mut c, conn, &col_by_num).await?;
+    c.restrict(managed);
+    read_publications(&mut c, conn).await?;
+
     c.build_nodes();
 
     // Edges Postgres records itself (GR-2, FN-1).
@@ -497,28 +511,39 @@ impl Catalog {
     /// Turns typed objects into graph nodes with canonical definitions, plus
     /// the parent edges (column -> table and so on).
     fn build_nodes(&mut self) {
-        let g = &mut self.graph;
-        let add = |g: &mut Graph, id: &str, k: Kind, def: J, iface: Option<J>| {
+        let mut g = std::mem::take(&mut self.graph);
+        let g = &mut g;
+        let add = |g: &mut Graph, id: &str, k: Kind, mut def: J, iface: Option<J>| {
+            if let J::Obj(m) = &mut def {
+                if k != Kind::Column && !self.acl(id).is_empty() {
+                    m.insert("acl".into(), J::s(self.acl(id)));
+                }
+            }
             let d = def.encode();
             let i = iface.map(|i| i.encode()).unwrap_or_else(|| d.clone());
             g.add(graph::Node { id: id.to_string(), kind: k, def: d, iface: i, src: None });
         };
         for sc in self.schemas.values() {
-            add(g, &sc.id, Kind::Schema, J::obj([("name", J::s(&sc.name))]), None);
+            add(g, &sc.id, Kind::Schema, J::obj([("name", J::s(&sc.name))]), Some(J::obj([("name", J::s(&sc.name))])));
         }
         for e in self.extensions.values() {
             add(g, &e.id, Kind::Extension, J::obj([("name", J::s(&e.name)), ("schema", J::s(&e.schema))]), Some(J::obj([("name", J::s(&e.name))])));
         }
         for t in self.tables.values() {
-            add(g, &t.id, Kind::Table, J::obj([("options", J::s(&t.options))]), Some(J::obj([])));
+            let mut table = J::obj([("options", J::s(&t.options))]);
+            set(&mut table, "rls", &t.rls);
+            add(g, &t.id, Kind::Table, table, Some(J::obj([])));
             for col in &t.columns {
                 let mut inline: Vec<[String; 2]> = col.inline.iter().map(|k| [k.name.clone(), k.def.clone()]).collect();
                 inline.sort_by(|a, b| a[0].cmp(&b[0]));
-                add(g, &col.id, Kind::Column, J::obj([
+                let mut def = J::obj([
                     ("type", J::s(&col.typ)), ("collation", J::s(&col.collation)), ("not_null", J::Bool(col.not_null)),
                     ("default", J::s(&col.default)), ("identity", J::s(&col.identity)), ("generated", J::s(&col.generated)),
                     ("constraints", J::pairs(Some(&inline))),
-                ]), Some(J::obj([("type", J::s(&col.typ)), ("collation", J::s(&col.collation))])));
+                ]);
+                set(&mut def, "acl", self.column_acl(&t.id, &col.name));
+                set(&mut def, "sequence_acl", self.acl(&col.id));
+                add(g, &col.id, Kind::Column, def, Some(J::obj([("type", J::s(&col.typ)), ("collation", J::s(&col.collation))])));
                 g.use_(&col.id, &t.id);
             }
             for k in &t.constraints {
@@ -530,9 +555,23 @@ impl Catalog {
             add(g, &ix.id, Kind::Index, J::obj([("def", J::s(&ix.def)), ("valid", J::Bool(ix.valid))]), None);
             g.use_(&ix.id, &ix.table);
         }
+        let view = |vw: &View| {
+            let mut def = J::obj([("query", J::s(&vw.query)), ("options", J::s(&vw.options)), ("columns", J::pairs(vw.columns.as_deref()))]);
+            let mut acls: Vec<[String; 2]> = vw.columns.iter().flatten()
+                .map(|[col, _]| [col.clone(), self.column_acl(&vw.id, col).to_string()]).filter(|[_, a]| !a.is_empty()).collect();
+            acls.sort_by(|a, b| a[0].cmp(&b[0]));
+            if let (J::Obj(m), false) = (&mut def, acls.is_empty()) {
+                m.insert("column_acl".into(), J::pairs(Some(&acls)));
+            }
+            def
+        };
         for vw in self.views.values() {
-            add(g, &vw.id, Kind::View, J::obj([("query", J::s(&vw.query)), ("options", J::s(&vw.options)), ("columns", J::pairs(vw.columns.as_deref()))]),
-                Some(J::obj([("columns", J::pairs(vw.columns.as_deref()))])));
+            add(g, &vw.id, Kind::View, view(vw), Some(J::obj([("columns", J::pairs(vw.columns.as_deref()))])));
+        }
+        for p in self.policies.values() {
+            add(g, &p.id, Kind::Policy, J::obj([("cmd", J::s(&p.command)), ("permissive", J::Bool(p.permissive)), ("roles", strings(&p.roles)),
+                ("using", J::s(&p.using)), ("check", J::s(&p.check))]), Some(J::obj([])));
+            g.use_(&p.id, &p.table);
         }
         for f in self.functions.values() {
             let iface = if f.kind() == Kind::Procedure { J::obj([]) } else { J::obj([("result", J::s(&f.result))]) };
@@ -553,13 +592,14 @@ impl Catalog {
                 Some(J::obj([("name", J::s(&s.name))])));
         }
         for vw in self.matviews.values() {
-            add(g, &vw.id, Kind::Matview, J::obj([("query", J::s(&vw.query)), ("options", J::s(&vw.options)), ("columns", J::pairs(vw.columns.as_deref()))]),
-                Some(J::obj([("columns", J::pairs(vw.columns.as_deref()))])));
+            add(g, &vw.id, Kind::Matview, view(vw), Some(J::obj([("columns", J::pairs(vw.columns.as_deref()))])));
         }
         for tg in self.triggers.values() {
             add(g, &tg.id, Kind::Trigger, J::obj([("def", J::s(&tg.def)), ("enabled", J::s(&tg.enabled))]), None);
             g.use_(&tg.id, &tg.table);
         }
+        self.graph = std::mem::take(g);
+        self.publication_nodes();
     }
 
     /// The table of a column or constraint node and its name.
@@ -613,13 +653,10 @@ impl Function {
     }
 }
 
-/// Renders an ACL as sorted "grantee=PRIVILEGE[*]" entries without the
-/// owner's own rows, so it reads the same whoever owns the object.
-fn acl_list(acl: &str) -> String {
-    format!("coalesce((SELECT string_agg(e, ',' ORDER BY e) FROM (
-        SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END
-               || '=' || a.privilege_type || CASE WHEN a.is_grantable THEN '*' ELSE '' END AS e
-        FROM aclexplode({acl}) a WHERE a.grantee <> p.proowner) x), '')")
+fn set(def: &mut J, key: &str, value: &str) {
+    if let (J::Obj(m), false) = (def, value.is_empty()) {
+        m.insert(key.into(), J::s(value));
+    }
 }
 
 pub fn default_constraint_name(contype: &str, table: &str, col: &str) -> String {

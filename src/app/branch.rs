@@ -278,7 +278,7 @@ impl Project {
         };
         let schemas = [from, to];
         let declared = declared_in(&schemas);
-        let p = postgres::make_plan(&from_db, &to_db, Some(&declared), &online(to), &to.renames()).await;
+        let p = postgres::make_plan(&from_db, &to_db, Some(&declared), &online(to), &to.renames(), &Default::default()).await;
         from_db.drop_db().await;
         to_db.drop_db().await;
         p

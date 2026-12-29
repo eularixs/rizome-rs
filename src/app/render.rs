@@ -46,6 +46,10 @@ fn constraints_list(v: Option<&Value>) -> String {
     hclfile::list(&pairs.into_iter().map(|[_, d]| d).collect::<Vec<_>>())
 }
 
+fn string_list(v: Option<&Value>) -> String {
+    hclfile::list(&v.and_then(Value::as_array).into_iter().flatten().map(|v| jstr(Some(v))).collect::<Vec<_>>())
+}
+
 fn render_hcl(t: &Tree, keep: Option<&(dyn Fn(&str) -> bool + Sync)>) -> String {
     let t = sub_tree(t, keep);
     let mut w = hclfile::Writer::default();
@@ -70,7 +74,7 @@ fn render_hcl(t: &Tree, keep: Option<&(dyn Fn(&str) -> bool + Sync)>) -> String 
         match n.kind {
             Kind::Table => {
                 w.open(&format!("table {}", hclfile::quote(&strip(id, "table:"))));
-                w.attrs(&[("feature", q(&n.own)), ("hash", q(&n.hash))]);
+                w.attrs(&[("feature", q(&n.own)), ("hash", q(&n.hash)), ("rls", q(&jstr(def.get("rls")))), ("acl", q(&jstr(def.get("acl"))))]);
                 for cid in children.get(id.as_str()).map(|v| v.as_slice()).unwrap_or_default() {
                     let c = &t.nodes[*cid];
                     let cd = def_map(c);
@@ -80,7 +84,11 @@ fn render_hcl(t: &Tree, keep: Option<&(dyn Fn(&str) -> bool + Sync)>) -> String 
                         let nullable = if cd.get("not_null") == Some(&Value::Bool(true)) { "false".to_string() } else { String::new() };
                         let typ = match cd.get("type") { None | Some(Value::Null) => "<nil>".to_string(), v => jstr(v) };
                         w.attrs(&[("type", q(&typ)), ("null", nullable), ("default", q(&jstr(cd.get("default")))),
-                            ("constraints", constraints_list(cd.get("constraints"))), ("feature", q(&c.own)), ("hash", q(&c.hash))]);
+                            ("constraints", constraints_list(cd.get("constraints"))), ("acl", q(&jstr(cd.get("acl")))),
+                            ("sequence_acl", q(&jstr(cd.get("sequence_acl")))), ("feature", q(&c.own)), ("hash", q(&c.hash))]);
+                    } else if c.kind == Kind::Policy {
+                        w.attrs(&[("cmd", q(&jstr(cd.get("cmd")))), ("permissive", jstr(cd.get("permissive"))), ("roles", string_list(cd.get("roles"))),
+                            ("using", q(&jstr(cd.get("using")))), ("check", q(&jstr(cd.get("check")))), ("feature", q(&c.own)), ("hash", q(&c.hash))]);
                     } else {
                         w.attrs(&[("def", q(&jstr(cd.get("def")))), ("online", bool_str(c.online)), ("feature", q(&c.own)), ("hash", q(&c.hash))]);
                     }
@@ -127,6 +135,15 @@ fn render_hcl(t: &Tree, keep: Option<&(dyn Fn(&str) -> bool + Sync)>) -> String 
                     w.attrs(&[("def", q(&jstr(def_map(c).get("def")))), ("online", bool_str(c.online)), ("feature", q(&c.own)), ("hash", q(&c.hash))]);
                     w.close();
                 }
+                w.close();
+            }
+            Kind::Publication => {
+                w.open(&format!("publication {}", hclfile::quote(&strip(id, "publication:"))));
+                let tables: Vec<String> = def.get("tables").and_then(Value::as_array).into_iter().flatten()
+                    .map(|t| String::from_utf8(crate::state::go_json(t).unwrap_or_default()).unwrap_or_default()).collect();
+                w.attrs(&[("feature", q(&n.own)), ("hash", q(&n.hash)), ("uses", hclfile::list(&n.uses)),
+                    ("all_tables", jstr(def.get("all_tables"))), ("publish", string_list(def.get("publish"))),
+                    ("via_root", jstr(def.get("via_root"))), ("schemas", string_list(def.get("schemas"))), ("tables", hclfile::list(&tables))]);
                 w.close();
             }
             Kind::Extension => {

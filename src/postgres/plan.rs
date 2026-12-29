@@ -1,7 +1,7 @@
 //! Planner: moves a database from one schema to another (port of
 //! adapters/postgres/plan.go), on top of the pg-schema-diff port in crate::planner.
 
-use super::{qname, quote_ident, read_catalog, sorted_keys, Catalog, Constraint, Declared, Domain, Enum, Res, Table, TempDB, DEFAULT_SCHEMA};
+use super::{policy_fixes, privilege_fixes, publication_fixes, qname, quote_ident, read_catalog, Catalog, Constraint, Declared, Domain, Enum, Res, Table, TargetFacts, TempDB, DEFAULT_SCHEMA};
 use crate::db::{self, Row};
 use crate::model::{self, Error, Errors, Kind};
 use crate::planner::{self, escape_identifier as escape};
@@ -73,6 +73,17 @@ impl Plan {
     }
 }
 
+pub(super) struct PlanFix {
+    pub sql: String,
+    pub only_run: bool,
+}
+
+impl PlanFix {
+    pub fn new(sql: String) -> PlanFix {
+        PlanFix { sql, only_run: false }
+    }
+}
+
 const MAX_IDENT: usize = 63;
 
 // Plan error codes.
@@ -87,6 +98,7 @@ static CREATE_INDEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)^\
 static TYPE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(CREATE|ALTER|DROP)\s+TYPE\s").unwrap());
 static EXT_UPDATE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*ALTER\s+EXTENSION\s+\S+\s+UPDATE").unwrap());
 static EXT_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)^(\s*CREATE\s+EXTENSION\s.*?)\s+VERSION\s+"[^"]*""#).unwrap());
+static SECURITY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*((GRANT|REVOKE)\s|(CREATE|ALTER|DROP)\s+POLICY\s|ALTER\s+TABLE\s.*\sROW\s+LEVEL\s+SECURITY\s*$)").unwrap());
 
 fn sort_hazards(h: &mut [Hazard]) {
     h.sort_by(|a, b| (a.typ.clone() + &a.message).cmp(&(b.typ.clone() + &b.message)));
@@ -97,7 +109,8 @@ fn sort_hazards(h: &mut [Hazard]) {
 /// holds the desired state. declared decides constraint folding (see
 /// read_catalog) on both sides. online lists index nodes to build
 /// CONCURRENTLY in their own steps.
-pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, online: &BTreeSet<String>, renames: &BTreeMap<String, String>) -> Result<Plan, Errors> {
+pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, online: &BTreeSet<String>, renames: &BTreeMap<String, String>,
+    facts: &TargetFacts) -> Result<Plan, Errors> {
     let fail = |err: String| vec![Error { code: CODE_PLAN_FAILED.into(), msg: err, fix: "report this plan failure; the schemas involved build fine on their own".into(), ..Default::default() }];
     let to_cat = read_catalog(&to.db, declared).await.map_err(|e| fail(e.to_string()))?;
     let mut renamed = Vec::new();
@@ -118,11 +131,14 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
     let mut drop_set: BTreeMap<String, bool> = BTreeMap::new();
     for (id, n) in &from_cat.graph.nodes {
         let m = to_cat.graph.nodes.get(id);
-        let rebuilt = n.kind == Kind::Matview && m.is_some_and(|m| m.def != n.def);
+        let rebuilt = n.kind == Kind::Matview && m.is_some() && {
+            let (a, b) = (&from_cat.matviews[id], &to_cat.matviews[id]);
+            a.query != b.query || a.options != b.options || a.columns != b.columns
+        };
         if rebuilt || m.is_none_or(|m| m.iface != n.iface) {
             changed.push(id.clone());
         }
-        if rebuilt {
+        if rebuilt || (n.kind == Kind::Policy && m.is_none_or(|m| m.def != n.def)) {
             drop_set.insert(id.clone(), true);
         }
     }
@@ -133,7 +149,7 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
     }
     for id in deps {
         match from_cat.graph.nodes[&id].kind {
-            Kind::View | Kind::Matview | Kind::Trigger => {
+            Kind::View | Kind::Matview | Kind::Trigger | Kind::Policy => {
                 drop_set.insert(id, true);
             }
             Kind::Index => {
@@ -152,7 +168,7 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
     }
     let enum_deps: BTreeSet<String> = from_cat.graph.dependents(&kinds.replaced).into_iter().collect();
     for id in &enum_deps {
-        if matches!(from_cat.graph.nodes[id].kind, Kind::View | Kind::Matview | Kind::Trigger | Kind::Index | Kind::Function | Kind::Procedure | Kind::Constraint | Kind::FK) {
+        if matches!(from_cat.graph.nodes[id].kind, Kind::View | Kind::Matview | Kind::Trigger | Kind::Index | Kind::Function | Kind::Procedure | Kind::Constraint | Kind::FK | Kind::Policy) {
             drop_set.insert(id.clone(), true);
         }
     }
@@ -172,9 +188,17 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
             return Err(fail(format!("drop dependent {id}: {e}")));
         }
         p.steps[0].statements.push(stmt);
-        p.dropped.push(id.clone());
+        if !from_cat.policies.contains_key(id) || to_cat.policies.contains_key(id) {
+            p.dropped.push(id.clone());
+        }
     }
     p.dropped.sort();
+    let affected: BTreeSet<String> = enum_deps.iter().chain(&changed).cloned().collect();
+    let (released, removed_publications) = from_cat.release_publications(&to_cat, &affected);
+    for q in &released {
+        db::raw_sql(q).execute(&from.db).await.map_err(|e| fail(format!("{}: {e}", first_line(q))))?;
+    }
+    p.steps[0].statements.extend(released);
     for q in kinds.labels.iter().flat_map(|s| &s.statements) {
         db::raw_sql(q).execute(&from.db).await.map_err(|e| fail(format!("{}: {e}", first_line(q))))?;
     }
@@ -191,12 +215,12 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
             p.steps[0].statements.push(q);
         }
     }
-    let ran = p.steps[0].statements.len() - p.dropped.len();
+    let ran = p.steps[0].statements.len();
     p.steps[0].statements.extend(kinds.creates.iter().cloned());
 
     let mut schemas = BTreeSet::from([DEFAULT_SCHEMA.to_string()]);
     for c in [&from_cat, &to_cat] {
-        for n in c.graph.nodes.values() {
+        for n in c.graph.nodes.values().filter(|n| n.kind != Kind::Publication) {
             let rest = n.id.split_once(':').map_or("", |(_, r)| r);
             schemas.insert(rest.split('.').next().unwrap_or("").to_string());
         }
@@ -216,7 +240,7 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
         if EXT_UPDATE_RE.is_match(ddl) {
             continue; // extension versions follow the server, not the schema
         }
-        if TYPE_RE.is_match(ddl) {
+        if TYPE_RE.is_match(ddl) || SECURITY_RE.is_match(ddl) {
             continue;
         }
         let mut ddl = EXT_VERSION_RE.replace_all(ddl, "${1}").into_owned();
@@ -258,7 +282,9 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
         "{id} loses or reorders labels, so the type is replaced; rows that still hold a removed label make the apply fail and roll back")));
     let rebuilt = p.dropped.iter().filter(|id| to_cat.matviews.contains_key(*id)).map(|id| ("IMPACTS_DATABASE_PERFORMANCE",
         format!("{id} is dropped and created again, and its query runs during the apply")));
-    for (typ, message) in replaced.chain(rebuilt) {
+    let dropped_publications = removed_publications.iter()
+        .map(|id| ("PUBLICATION_DROPPED", format!("{id} is dropped; its subscribers stop receiving changes")));
+    for (typ, message) in replaced.chain(dropped_publications).chain(rebuilt) {
         p.steps[0].hazards.push(typ.into());
         add_hazard(&mut p.hazards, Hazard { typ: typ.into(), message });
     }
@@ -282,41 +308,31 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
             fix: "update or drop the dependents the error names, then rizome check".into(), ..Default::default() }]);
     }
     let mut after = read_catalog(&from.db, declared).await.map_err(|e| fail(e.to_string()))?;
-    // Function privileges (FN-6): pg-schema-diff does not plan them, and a
-    // recreated function starts from the default, so compare after the DDL.
-    let mut fix = Vec::new();
-    for id in sorted_keys(&to_cat.functions) {
-        let t = &to_cat.functions[&id];
-        let Some(a) = after.functions.get(&id) else { continue };
-        if a.acl == t.acl {
-            continue;
-        }
-        let (sig, what) = (t.signature(), t.kind().as_str().to_uppercase());
-        fix.push(format!("REVOKE ALL ON {what} {sig} FROM PUBLIC"));
-        for e in a.grants() {
-            let who = e.split_once('=').map_or(e.as_str(), |(w, _)| w);
-            if who != "PUBLIC" {
-                fix.push(format!("REVOKE ALL ON {what} {sig} FROM {who}"));
-            }
-        }
-        if t.acl.is_empty() {
-            fix.push(format!("GRANT EXECUTE ON {what} {sig} TO PUBLIC"));
-        } else {
-            fix.extend(t.grant_sql().into_iter().skip(1));
-        }
-    }
+    // Row level security, policies and privileges: rizome plans them itself,
+    // and a recreated object starts from the default, so compare after the DDL.
+    let mut found = Vec::new();
+    let mut fix: Vec<PlanFix> = policy_fixes(&from_cat, &after, &to_cat, &mut found).into_iter().map(PlanFix::new).collect();
+    fix.extend(privilege_fixes(&from_cat, &after, &to_cat, facts, &mut found));
+    fix.extend(publication_fixes(&from_cat, &after, &to_cat, &facts.publications, &mut found).into_iter().map(PlanFix::new));
     if !fix.is_empty() {
-        for q in &fix {
-            if let Err(e) = db::raw_sql(q).execute(&from.db).await {
-                return Err(fail(format!("{q}: {e}")));
-            }
-        }
         if p.steps[0].online {
             p.steps.insert(0, Step::default());
         }
-        p.steps[0].statements.extend(fix);
-        p.steps[0].hazards.push("AUTHZ_UPDATE".into());
-        add_hazard(&mut p.hazards, Hazard { typ: "AUTHZ_UPDATE".into(), message: "function privileges change".into() });
+        for f in fix {
+            p.steps[0].statements.push(f.sql.clone());
+            if f.only_run {
+                continue;
+            }
+            if let Err(e) = db::raw_sql(&f.sql).execute(&from.db).await {
+                return Err(fail(format!("{}: {e}", f.sql)));
+            }
+        }
+        for h in found {
+            if !p.steps[0].hazards.contains(&h.typ) {
+                p.steps[0].hazards.push(h.typ.clone());
+            }
+            add_hazard(&mut p.hazards, h);
+        }
         sort_hazards(&mut p.hazards);
         p.cost = cost(&p);
         after = read_catalog(&from.db, declared).await.map_err(|e| fail(e.to_string()))?;
@@ -566,7 +582,7 @@ async fn rename_statements(db: &db::PgPool, before: &Catalog, to: &Catalog, rena
     Ok(out)
 }
 
-fn default_name(contype: &str, table: &str, cols: &[String]) -> String {
+pub(super) fn default_name(contype: &str, table: &str, cols: &[String]) -> String {
     let label = match contype {
         "p" => "pkey",
         "u" => "key",
@@ -635,7 +651,6 @@ impl Plan {
     /// the others, and the order that worked becomes the plan's order:
     /// pg-schema-diff can emit a BEGIN ATOMIC function before a table its body reads.
     async fn run_on(&mut self, db: &TempDB, renamed: usize) -> Result<(), String> {
-        let ran = renamed + self.dropped.len();
         for (i, s) in self.steps.iter_mut().enumerate() {
             if s.online {
                 for st in &s.statements {
@@ -645,7 +660,7 @@ impl Plan {
                 }
                 continue;
             }
-            let skip = if i == 0 { ran } else { 0 };
+            let skip = if i == 0 { renamed } else { 0 };
             let mut done = s.statements[..skip].to_vec();
             let mut pending = s.statements[skip..].to_vec();
             let mut last_err = String::new();
@@ -724,6 +739,12 @@ impl Catalog {
         }
         if let Some(s) = self.schemas.get(id) {
             return format!("DROP SCHEMA {}", quote_ident(&s.name));
+        }
+        if let Some(p) = self.publications.get(id) {
+            return format!("DROP {}", p.on());
+        }
+        if let Some(p) = self.policies.get(id) {
+            return format!("DROP POLICY {}", p.on());
         }
         if self.indexes.contains_key(id) {
             return format!("DROP INDEX {}", index_name(id));

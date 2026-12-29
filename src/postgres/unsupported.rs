@@ -19,12 +19,6 @@ pub async fn unsupported(db: &PgPool) -> Res<Errors> {
         WHERE (t.typtype = 'r' OR (t.typtype = 'c' AND c.relkind = 'c') OR (t.typtype = 'b' AND t.typcategory <> 'A'))
             AND {us} AND {}
         UNION ALL
-        SELECT 'policy', format('%I on %I.%I', p.polname, n.nspname, c.relname)
-        FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE {us}
-        UNION ALL
-        SELECT 'publication', format('%I', pubname) FROM pg_publication
-        UNION ALL
         SELECT 'rule', format('%I on %I.%I', r.rulename, n.nspname, c.relname)
         FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE r.rulename <> '_RETURN' AND {us} AND {}

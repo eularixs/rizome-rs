@@ -1,9 +1,11 @@
 //! State-file parser: turns SQL files into statements and nodes.
 
 use super::lex::{lex, TokKind, Token};
+use super::plan::default_name;
+use super::{RLS_ENABLE, RLS_FORCE};
 use crate::fsys::{self, Fsys};
 use crate::model::{self, Error, Errors, Kind, Node, Pos, Schema, Statement, Target};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 /// The schema of unqualified names.
@@ -53,8 +55,7 @@ pub fn parse_dir(fsys: &dyn Fsys, dir: &str) -> Result<Schema, ParseError> {
         }
     }
     adopt_matview_indexes(&mut s);
-    resolve_routine_grants(&mut s);
-    errs.extend(check_grants(&s));
+    errs.extend(check_grants(&mut s));
     errs.extend(check_renames(&s));
     if !errs.is_empty() {
         return Err(ParseError::Schema(Box::new(s), errs));
@@ -75,31 +76,56 @@ fn adopt_matview_indexes(s: &mut Schema) {
     }
 }
 
-fn resolve_routine_grants(s: &mut Schema) {
+/// Resolves the objects of GRANT, REVOKE and row level security statements
+/// and reports those the schema does not declare.
+pub fn check_grants(s: &mut Schema) -> Errors {
+    let mut errs = Errors::new();
     let Schema { nodes, grants, .. } = s;
     for g in grants {
-        for id in &mut g.grant.as_mut().unwrap().targets {
-            let procedure = id.replacen("function:", "procedure:", 1);
-            if !nodes.contains_key(id) && nodes.contains_key(&procedure) {
-                *id = procedure;
+        let pos = &g.pos;
+        let grant = g.grant.as_mut().unwrap();
+        let rls = !grant.rls.is_empty();
+        for id in &mut grant.targets {
+            if !rls {
+                *id = resolve_target(nodes, id);
             }
-        }
-    }
-}
-
-/// Reports GRANT/REVOKE statements on functions the schema does not declare.
-pub fn check_grants(s: &Schema) -> Errors {
-    let mut errs = Errors::new();
-    for g in &s.grants {
-        for id in &g.grant.as_ref().unwrap().targets {
-            if !s.nodes.contains_key(id) {
-                errs.push(Error::new(CODE_UNKNOWN_TARGET, id, g.pos.clone(),
-                    "privileges are set on a function the schema does not declare",
-                    format!("check the function name and argument types in {}", g.pos)));
+            if nodes.contains_key(id) {
+                continue;
             }
+            let kind = id.split(':').next().unwrap_or("");
+            let mut msg = format!("privileges are set on a {kind} the schema does not declare");
+            let mut fix = format!("check the name in {pos}");
+            if rls {
+                msg = "row level security is set on a table the schema does not declare".into();
+            } else if kind == "function" {
+                fix = format!("check the function name and argument types in {pos}");
+            }
+            errs.push(Error::new(CODE_UNKNOWN_TARGET, id, pos.clone(), msg, fix));
         }
     }
     errs
+}
+
+fn resolve_target(nodes: &BTreeMap<String, Node>, id: &str) -> String {
+    let Some((kind, name)) = id.split_once(':').filter(|_| !nodes.contains_key(id)) else { return id.into() };
+    let others: &[&str] = match kind {
+        "function" => &["procedure"],
+        "table" => &["view", "matview", "sequence"],
+        "enum" => &["domain"],
+        _ => &[],
+    };
+    if let Some(other) = others.iter().map(|k| format!("{k}:{name}")).find(|o| nodes.contains_key(o)) {
+        return other;
+    }
+    if kind == "table" || kind == "sequence" {
+        let serial = nodes.values().find(|n| {
+            n.kind == Kind::Column && format!("{}.{}", n.schema, default_name("s", &n.name, std::slice::from_ref(&n.sub))) == name
+        });
+        if let Some(n) = serial {
+            return n.id.clone();
+        }
+    }
+    id.into()
 }
 
 pub fn check_renames(s: &Schema) -> Errors {
@@ -283,6 +309,16 @@ impl Parser<'_> {
         let toks: Vec<Token> = all.iter().filter(|t| t.kind != TokKind::Comment).cloned().collect();
         let head = toks[0].val.clone();
         let up = head.to_uppercase();
+        if head == "alter" && toks.len() > 1 && toks[1].val == "table" {
+            if let Some(g) = row_security(&toks) {
+                if !anns.is_empty() {
+                    self.fail(first, model::CODE_MISPLACED_ANNOTATION, "", "annotations cannot be set on ALTER TABLE",
+                        "move them above the CREATE statement of the table");
+                }
+                st.grant = Some(g);
+                return Some(st);
+            }
+        }
         if head == "alter" || head == "drop" {
             self.fail(first, model::CODE_FORBIDDEN_STATEMENT, "", format!("{up} is not allowed in state files"),
                 format!("describe the end state with CREATE; rizome plans the {up} for you"));
@@ -337,6 +373,12 @@ impl Parser<'_> {
         } else if pk.is("sequence") {
             c.next();
             self.sequence(&mut c)
+        } else if pk.is("publication") {
+            c.next();
+            self.publication(&mut c)
+        } else if pk.is("policy") {
+            c.next();
+            self.policy(&mut c)
         } else if pk.is("materialized") {
             c.next();
             self.matview(&mut c)
@@ -766,7 +808,80 @@ impl Parser<'_> {
         Some(model::id(Kind::Function, &s, &sig, ""))
     }
 
-    /// GRANT privs ON FUNCTION f(args)[, ...] TO roles, or the REVOKE form.
+    fn publication(&mut self, c: &mut Cursor) -> Option<Node> {
+        let Some(name) = c.name() else {
+            let t = c.peek();
+            self.expected(&t, "publication name");
+            return None;
+        };
+        let n = Node::new(model::id(Kind::Publication, "", &name, ""), Kind::Publication, "", &name);
+        let mut depth = 0i32;
+        while c.i < c.toks.len() {
+            let t = c.next();
+            if t.is_punct("(") {
+                depth += 1;
+            } else if t.is_punct(")") {
+                depth -= 1;
+            } else if depth == 0 && t.is("with") {
+                for o in c.group().unwrap_or_default() {
+                    if let Some(o) = o.first().filter(|o| o.val != "publish" && o.val != "publish_via_partition_root") {
+                        self.fail(o, model::CODE_UNSUPPORTED_STMT, &n.id, format!("publication option {} is not supported", o.val),
+                            "use publish or publish_via_partition_root");
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(n)
+    }
+
+    fn policy(&mut self, c: &mut Cursor) -> Option<Node> {
+        let name = c.name();
+        if name.is_none() || !c.accept(&["on"]) {
+            let t = c.peek();
+            self.expected(&t, "policy name and ON");
+            return None;
+        }
+        let name = name.unwrap();
+        let Some((s, table)) = c.qualified() else {
+            let t = c.peek();
+            self.expected(&t, "table name");
+            return None;
+        };
+        let mut n = Node::new(model::id(Kind::Policy, &s, &table, &name), Kind::Policy, &s, &table);
+        n.sub = name;
+        n.parent = model::id(Kind::Table, &s, &table, "");
+        while c.i < c.toks.len() && !c.peek().is("using") && !c.peek().is("with") {
+            if c.next().is("to") {
+                n.roles = self.roles(c)?;
+            }
+        }
+        Some(n)
+    }
+
+    fn roles(&mut self, c: &mut Cursor) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        loop {
+            let t = c.next();
+            if t.is("public") {
+            } else if t.is("current_user") || t.is("session_user") || t.is("current_role") {
+                self.fail(&t, model::CODE_UNSUPPORTED_STMT, "", format!("{} differs per database", t.val.to_uppercase()), "name the role");
+                return None;
+            } else if t.kind == TokKind::Ident || t.kind == TokKind::Quoted {
+                out.push(t.val.clone());
+            } else {
+                self.expected(&t, "role name");
+                return None;
+            }
+            if !c.punct(",") {
+                return Some(out);
+            }
+        }
+    }
+
+    /// GRANT privs ON <object>[, ...] TO roles, or the REVOKE form. Objects are
+    /// tables (and their columns), views, sequences, types, domains, schemas,
+    /// functions and procedures.
     fn grant(&mut self, c: &mut Cursor, revoke: bool) -> Option<model::Grant> {
         let verb = if revoke { "REVOKE" } else { "GRANT" };
         if revoke {
@@ -781,22 +896,56 @@ impl Parser<'_> {
                 "manage role membership outside rizome");
             return None;
         }
-        let procedure = c.accept(&["procedure"]);
-        if !procedure && !c.accept(&["function"]) && !c.accept(&["routine"]) {
+        let kind = if c.accept(&["function"]) || c.accept(&["routine"]) {
+            Kind::Function
+        } else if c.accept(&["procedure"]) {
+            Kind::Procedure
+        } else if c.accept(&["table"]) {
+            Kind::Table
+        } else if c.accept(&["sequence"]) {
+            Kind::Sequence
+        } else if c.accept(&["type"]) || c.accept(&["domain"]) {
+            Kind::Enum
+        } else if c.accept(&["schema"]) {
+            Kind::Schema
+        } else {
             let t = c.peek();
-            let what = t.val.to_uppercase();
-            self.fail(&t, model::CODE_UNSUPPORTED_STMT, "",
-                format!("{verb} ON {what} is not supported in this release; only function privileges are"),
-                "remove it, or keep it outside schema/");
-            return None;
-        }
+            if NOT_PER_OBJECT.contains(&t.val.as_str()) {
+                self.fail(&t, model::CODE_UNSUPPORTED_STMT, "", format!("{verb} ON {} is not supported in state files", t.val.to_uppercase()),
+                    "name each object, or keep it outside schema/");
+                return None;
+            }
+            Kind::Table
+        };
         let mut g = model::Grant { revoke, ..Default::default() };
         loop {
-            let mut id = self.func_sig(c)?;
-            if procedure {
-                id = id.replacen("function:", "procedure:", 1);
+            match kind {
+                Kind::Function | Kind::Procedure => {
+                    let id = self.func_sig(c)?;
+                    g.targets.push(id.replacen("function", kind.as_str(), 1));
+                }
+                Kind::Schema => {
+                    let t = c.peek();
+                    let Some(name) = c.name() else {
+                        self.expected(&t, "schema name");
+                        return None;
+                    };
+                    if name == DEFAULT_SCHEMA {
+                        self.fail(&t, model::CODE_UNSUPPORTED_STMT, "", "privileges on schema public are not managed by rizome",
+                            "set them outside rizome");
+                        return None;
+                    }
+                    g.targets.push(model::id(kind, &name, &name, ""));
+                }
+                _ => {
+                    let Some((s, n)) = c.qualified() else {
+                        let t = c.peek();
+                        self.expected(&t, "object name");
+                        return None;
+                    };
+                    g.targets.push(model::id(kind, &s, &n, ""));
+                }
             }
-            g.targets.push(id);
             if !c.punct(",") {
                 break;
             }
@@ -806,24 +955,27 @@ impl Parser<'_> {
             self.expected(&t, "TO or FROM");
             return None;
         }
-        loop {
-            let t = c.next();
-            if t.is("public") {
-            } else if t.is("current_user") || t.is("session_user") || t.is("current_role") {
-                self.fail(&t, model::CODE_UNSUPPORTED_STMT, "", format!("{} differs per database", t.val.to_uppercase()), "name the role");
-                return None;
-            } else if t.kind == TokKind::Ident || t.kind == TokKind::Quoted {
-                g.roles.push(t.val.clone());
-            } else {
-                self.expected(&t, "role name");
-                return None;
-            }
-            if !c.punct(",") {
-                break;
-            }
-        }
+        g.roles = self.roles(c)?;
         Some(g)
     }
+}
+
+const NOT_PER_OBJECT: [&str; 7] = ["all", "database", "language", "large", "parameter", "foreign", "tablespace"];
+
+fn row_security(toks: &[Token]) -> Option<model::Grant> {
+    let mut c = Cursor { toks, i: 2 };
+    let (s, table) = c.qualified()?;
+    let rls = if c.accept(&["enable"]) {
+        RLS_ENABLE
+    } else if c.accept(&["force"]) {
+        RLS_FORCE
+    } else {
+        return None;
+    };
+    if !c.accept(&["row", "level", "security"]) || c.i != c.toks.len() {
+        return None;
+    }
+    Some(model::Grant { targets: vec![model::id(Kind::Table, &s, &table, "")], rls: rls.into(), ..Default::default() })
 }
 
 struct Element {
@@ -1120,6 +1272,37 @@ mod tests {
             let codes: Vec<_> = errs.iter().map(|e| e.code.as_str()).collect();
             assert_eq!(codes, vec!["UNSUPPORTED_STATEMENT"], "{src}");
         }
+    }
+
+    #[test]
+    fn policy_and_grant_statements() {
+        for (src, code) in [
+            ("CREATE POLICY p ON t TO current_user USING (true);", "UNSUPPORTED_STATEMENT"),
+            ("-- @rizome:feature x\nALTER TABLE t ENABLE ROW LEVEL SECURITY;", "MISPLACED_ANNOTATION"),
+            ("ALTER TABLE t ENABLE ROW LEVEL SECURITY, ADD c int;", "FORBIDDEN_STATEMENT"),
+            ("ALTER TABLE t DISABLE ROW LEVEL SECURITY;", "FORBIDDEN_STATEMENT"),
+            ("ALTER TABLE ONLY t ENABLE ROW LEVEL SECURITY;", "FORBIDDEN_STATEMENT"),
+            ("GRANT SELECT ON ALL TABLES IN SCHEMA public TO x;", "UNSUPPORTED_STATEMENT"),
+            ("GRANT USAGE ON SCHEMA public TO x;", "UNSUPPORTED_STATEMENT"),
+        ] {
+            assert_eq!(ids(src).1.first().map(|e| e.code.as_str()), Some(code), "{src}");
+        }
+        let (mut s, _) = check("");
+        for st in parse_file("schema/p.sql", "ALTER TABLE nope ENABLE ROW LEVEL SECURITY;").0 {
+            s.add(st).unwrap();
+        }
+        let errs = check_grants(&mut s);
+        assert_eq!(errs.iter().map(|e| e.node.as_str()).collect::<Vec<_>>(), ["table:public.nope"]);
+    }
+
+    #[test]
+    fn publication_statements() {
+        let (got, errs) = ids(r#"CREATE PUBLICATION "Feed" FOR TABLE a (id) WHERE (with_it) WITH (publish = 'insert');"#);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(got, ["publication:Feed"]);
+        assert_eq!(model::parse_id("publication:Feed"), Some(Kind::Publication));
+        let (_, errs) = ids("CREATE PUBLICATION p FOR ALL TABLES WITH (publish_generated_columns = stored);");
+        assert_eq!(errs.iter().map(|e| e.code.as_str()).collect::<Vec<_>>(), ["UNSUPPORTED_STATEMENT"]);
     }
 
     #[test]

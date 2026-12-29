@@ -103,6 +103,71 @@ async fn objects_hashes_match_go() {
     }
 }
 
+#[tokio::test]
+#[ignore]
+async fn policies_hashes_match_go() {
+    let src = postgres::parse_dir(&DirFs::new(root().join("testdata/policies")), "schema").unwrap();
+    for major in majors() {
+        let s = scratch(major).await;
+        let a = analyze(&s, &src).await;
+        let want = std::fs::read_to_string(root().join(format!("testdata/golden/policies-graph-pg{major}.txt"))).unwrap();
+        assert_eq!(describe(&a), want, "pg{major}");
+
+        let script = postgres::script(&a.catalog.render_script(&a.order, None, None));
+        let db = s.create().await.unwrap();
+        rizome::db::raw_sql(&format!("SET check_function_bodies = off;\n{script}")).execute(&db.db).await.unwrap_or_else(|e| panic!("pg{major}: {e}\n{script}"));
+        let declared = |id: &str| src.nodes.contains_key(id);
+        let cat = postgres::read_catalog(&db.db, Some(&declared)).await.unwrap();
+        assert_eq!(postgres::live_hashes(&cat), postgres::live_hashes(&a.catalog), "pg{major}\n{script}");
+        db.drop_db().await;
+
+        let (empty, built) = (s.create().await.unwrap(), s.create().await.unwrap());
+        postgres::analyze(&built, &src).await.unwrap_or_else(|e| panic!("{}", rizome::model::errors_string(&e)));
+        let plan = postgres::make_plan(&empty, &built, Some(&declared), &Default::default(), &Default::default(), &Default::default()).await
+            .unwrap_or_else(|e| panic!("{}", rizome::model::errors_string(&e)));
+        assert!(plan.steps.len() == 1 && !plan.steps[0].online, "pg{major}: one transaction expected\n{}", plan.sql());
+        for want in ["ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY", "CREATE POLICY \"Admins read all\" ON note"] {
+            assert!(plan.sql().contains(want), "pg{major}: no {want:?} in\n{}", plan.sql());
+        }
+        empty.drop_db().await;
+        built.drop_db().await;
+    }
+}
+
+fn parsed(sql: &str) -> rizome::model::Schema {
+    let mut fs = rizome::fsys::MapFs::default();
+    fs.0.insert("schema/x.sql".into(), sql.as_bytes().to_vec());
+    postgres::parse_dir(&fs, "schema").unwrap()
+}
+
+#[tokio::test]
+#[ignore]
+async fn sequence_not_granted() {
+    let src = parsed("CREATE TABLE t (id serial, a int);\nGRANT INSERT ON t TO rz_user;");
+    for major in majors() {
+        let a = analyze(&scratch(major).await, &src).await;
+        let got: Vec<(&str, &str)> = a.warnings.iter().map(|w| (w.code.as_str(), w.node.as_str())).collect();
+        assert_eq!(got, [(postgres::CODE_SEQUENCE_NOT_GRANTED, "column:public.t.id")], "pg{major}");
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn publication_hash_and_edges() {
+    let simple = parsed("CREATE TABLE account (id int PRIMARY KEY, email text);\nCREATE PUBLICATION simple FOR TABLE account;\n");
+    let mut hashes = std::collections::BTreeSet::new();
+    for major in majors() {
+        let a = analyze(&scratch(major).await, &simple).await;
+        hashes.insert(a.hashes["publication:simple"].full.clone());
+        assert_eq!(a.catalog.graph.uses("publication:simple"), ["table:public.account"], "pg{major}");
+    }
+    assert_eq!(hashes.len(), 1, "{hashes:?}");
+
+    let filtered = parsed("CREATE TABLE account (id int, email text);\nCREATE PUBLICATION p FOR TABLE account WHERE (id > 0);");
+    let a = analyze(&scratch(18).await, &filtered).await;
+    assert_eq!(a.catalog.graph.uses("publication:p"), ["column:public.account.id", "table:public.account"]);
+}
+
 /// Rendering the analysed catalog equals the Go golden render.
 #[tokio::test]
 #[ignore]

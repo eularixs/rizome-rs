@@ -42,7 +42,7 @@ async fn built(s: &Scratch, sch: &Schema) -> TempDB {
 
 async fn plan(from: TempDB, to: TempDB, sch: &[&Schema], online: &BTreeSet<String>) -> Plan {
     let declared = |id: &str| sch.iter().any(|s| s.nodes.contains_key(id));
-    let p = postgres::make_plan(&from, &to, Some(&declared), online, &Default::default()).await;
+    let p = postgres::make_plan(&from, &to, Some(&declared), online, &Default::default(), &Default::default()).await;
     from.drop_db().await;
     to.drop_db().await;
     match p {
@@ -167,7 +167,7 @@ async fn plan_add_email_audit() {
 async fn rename_plan(s: &Scratch, from: TempDB, to: &Schema) -> Plan {
     let declared = |id: &str| to.nodes.contains_key(id);
     let b = built(s, to).await;
-    let p = postgres::make_plan(&from, &b, Some(&declared), &BTreeSet::new(), &to.renames()).await;
+    let p = postgres::make_plan(&from, &b, Some(&declared), &BTreeSet::new(), &to.renames(), &Default::default()).await;
     from.drop_db().await;
     b.drop_db().await;
     p.unwrap_or_else(|e| panic!("{}", errors_string(&e)))

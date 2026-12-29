@@ -1,7 +1,8 @@
 //! Targets: the engine state recorded in each database (schema
 //! rizome_migration), the advisory lock and the apply executor.
 
-use super::{first_line, open_pool, read_catalog, read_catalog_tx, Catalog, Declared, Plan, Res, Step, STATE_SCHEMA};
+use super::privileges::recorded;
+use super::{first_line, open_pool, read_catalog_tx, read_target, Catalog, Declared, Managed, Plan, Res, Step, STATE_SCHEMA};
 use crate::db::{self, PgConnection, PgPool, PoolConnection, Row};
 use crate::graph;
 use crate::state::{NodeState, TargetState};
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS {s}.node_state (
   changeset  text,
   applied_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE {s}.node_state ADD COLUMN IF NOT EXISTS managed text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS {s}.target (
   id         boolean PRIMARY KEY DEFAULT true CHECK (id),
   version    text,
@@ -69,9 +71,11 @@ impl Target {
         if !exists {
             return Ok((out, ts));
         }
-        for r in db::query(&format!("SELECT node_id, hash, live_hash, coalesce(version, ''), coalesce(changeset, ''), to_json(applied_at)#>>'{{}}' FROM {STATE_SCHEMA}.node_state"))
+        for r in db::query(&format!("SELECT node_id, hash, live_hash, coalesce(version, ''), coalesce(changeset, ''), to_json(applied_at)#>>'{{}}',
+            coalesce(to_jsonb(s) ->> 'managed', '') FROM {STATE_SCHEMA}.node_state s"))
             .fetch_all(&self.db).await? {
-            let n = NodeState { id: r.try_get(0)?, hash: r.try_get(1)?, live_hash: r.try_get(2)?, version: r.try_get(3)?, changeset: r.try_get(4)?, applied_at: r.try_get(5)? };
+            let n = NodeState { id: r.try_get(0)?, hash: r.try_get(1)?, live_hash: r.try_get(2)?, version: r.try_get(3)?, changeset: r.try_get(4)?,
+                applied_at: r.try_get(5)?, managed: r.try_get(6)? };
             out.insert(n.id.clone(), n);
         }
         if let Some(r) = db::query(&format!("SELECT coalesce(version, ''), coalesce(snapshot, '') FROM {STATE_SCHEMA}.target"))
@@ -138,6 +142,7 @@ pub struct Record {
     pub command: String,
     pub from: String,
     pub plan_sql: String,
+    pub managed: Managed,
 }
 
 fn null_if(s: &str) -> Option<String> {
@@ -170,12 +175,17 @@ impl Session {
                 }
                 for q in &st.statements {
                     if let Err(e) = db::raw_sql(q).execute(&mut *tx).await {
-                        return Err(format!("{}: {e} ({kept})", first_line(q)).into());
+                        let hint = if db::pg_error(&e).is_some_and(|(code, _)| code == "42501") && q.contains("PUBLICATION ") {
+                            "; publications FOR ALL TABLES or FOR TABLES IN SCHEMA need a superuser, others need CREATE on the database and ownership of their tables"
+                        } else {
+                            ""
+                        };
+                        return Err(format!("{}: {e} ({kept}){hint}", first_line(q)).into());
                     }
                 }
             }
             let pending: Vec<&str> = online.iter().map(|s| s.node.as_str()).collect();
-            let cat = read_catalog_tx(&mut tx, declared).await?;
+            let cat = read_catalog_tx(&mut tx, declared, Some(&rec.managed)).await?;
             write_state(&mut tx, &cat, rec, &pending).await?;
             tx.commit().await?;
         }
@@ -184,7 +194,7 @@ impl Session {
                 self.audit(rec, &format!("failed: {e}")).await;
                 return Err(e);
             }
-            let cat = read_catalog(&self.db, declared).await?;
+            let cat = read_target(&self.db, declared, Some(&rec.managed)).await?;
             upsert(&mut self.conn, &cat, rec, &st.node).await?;
         }
         Ok(())
@@ -201,7 +211,7 @@ impl Session {
         if !rec.hashes.contains_key(&st.node) {
             return Ok(());
         }
-        let cat = read_catalog(&self.db, declared).await?;
+        let cat = read_target(&self.db, declared, Some(&rec.managed)).await?;
         upsert(&mut self.conn, &cat, rec, &st.node).await
     }
 
@@ -254,17 +264,18 @@ async fn upsert(q: &mut PgConnection, cat: &Catalog, rec: &Record, id: &str) -> 
     let Some(n) = cat.graph.nodes.get(id) else {
         return Err(format!("after apply, {id} is missing from the database").into());
     };
-    db::query(&format!("INSERT INTO {STATE_SCHEMA}.node_state (node_id, hash, live_hash, version, changeset, applied_at)
-        VALUES ($1, $2, $3, $4, $5, now())
-        ON CONFLICT (node_id) DO UPDATE SET hash = $2, live_hash = $3, version = $4, changeset = $5,
+    db::query(&format!("INSERT INTO {STATE_SCHEMA}.node_state (node_id, hash, live_hash, version, changeset, applied_at, managed)
+        VALUES ($1, $2, $3, $4, $5, now(), $6)
+        ON CONFLICT (node_id) DO UPDATE SET hash = $2, live_hash = $3, version = $4, changeset = $5, managed = $6,
           applied_at = CASE WHEN node_state.hash = $2 THEN node_state.applied_at ELSE now() END"))
         .bind(id).bind(rec.hashes.get(id).cloned().unwrap_or_default()).bind(graph::live_hash(n))
         .bind(null_if(&rec.version)).bind(rec.changeset.get(id).and_then(|c| null_if(c)))
+        .bind(recorded(&rec.managed).remove(id).unwrap_or_default())
         .execute(&mut *q).await?;
     Ok(())
 }
 
-/// Maps each column, constraint, foreign key, index and trigger to its table.
+/// Maps each column, constraint, foreign key, index, trigger and policy to its table.
 pub fn parents(cat: &Catalog) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for t in cat.tables.values() {
@@ -280,6 +291,9 @@ pub fn parents(cat: &Catalog) -> BTreeMap<String, String> {
     }
     for (id, tg) in &cat.triggers {
         out.insert(id.clone(), tg.table.clone());
+    }
+    for (id, p) in &cat.policies {
+        out.insert(id.clone(), p.table.clone());
     }
     out
 }

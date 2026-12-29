@@ -822,57 +822,6 @@ WHERE
             AND ext_depend.deptype = 'e'
     )"#;
 
-const GET_POLICIES: &str = r#"WITH roles AS (
-    SELECT
-        oid,
-        rolname
-    FROM pg_catalog.pg_roles
-    UNION
-    (
-        SELECT
-            0 AS ois,
-            'PUBLIC' AS role_name
-    )
-)
-
-SELECT
-    pol.polname::TEXT AS policy_name,
-    table_c.relname::TEXT AS owning_table_name,
-    table_namespace.nspname::TEXT AS owning_table_schema_name,
-    pol.polpermissive AS is_permissive,
-    (
-        SELECT ARRAY_AGG(roles.rolname)
-        FROM roles
-        WHERE roles.oid = ANY(pol.polroles)
-    )::TEXT [] AS applies_to,
-    pol.polcmd::TEXT AS cmd,
-    COALESCE(pg_catalog.pg_get_expr(
-        pol.polwithcheck, pol.polrelid
-    ), '')::TEXT AS check_expression,
-    COALESCE(
-        pg_catalog.pg_get_expr(pol.polqual, pol.polrelid), ''
-    )::TEXT AS using_expression,
-    (
-        SELECT ARRAY_AGG(a.attname)
-        FROM pg_catalog.pg_attribute AS a
-        INNER JOIN pg_catalog.pg_depend AS d ON a.attnum = d.refobjsubid
-        WHERE
-            d.objid = pol.oid
-            AND d.refobjid = table_c.oid
-            AND d.refclassid = 'pg_class'::REGCLASS
-            AND a.attrelid = table_c.oid
-            AND NOT a.attisdropped
-    )::TEXT [] AS column_names
-FROM pg_catalog.pg_policy AS pol
-INNER JOIN pg_catalog.pg_class AS table_c ON pol.polrelid = table_c.oid
-INNER JOIN
-    pg_catalog.pg_namespace AS table_namespace
-    ON table_c.relnamespace = table_namespace.oid
-WHERE
-    table_namespace.nspname NOT IN ('pg_catalog', 'information_schema')
-    AND table_namespace.nspname !~ '^pg_toast'
-    AND table_namespace.nspname !~ '^pg_temp'"#;
-
 const GET_VIEWS: &str = r#"SELECT
     n.nspname::TEXT AS schema_name,
     c.relname::TEXT AS view_name,
@@ -1012,47 +961,6 @@ WHERE
             AND depend.deptype = 'e'
     )"#;
 
-const GET_TABLE_PRIVILEGES: &str = r#"WITH parsed_acl AS (
-    SELECT
-        c.oid AS table_oid,
-        c.relname AS table_name,
-        n.nspname AS table_schema_name,
-        c.relowner AS owner_oid,
-        (ACLEXPLODE(c.relacl)).grantee AS grantee_oid,
-        (ACLEXPLODE(c.relacl)).privilege_type AS privilege_type,
-        (ACLEXPLODE(c.relacl)).is_grantable AS is_grantable
-    FROM pg_catalog.pg_class AS c
-    INNER JOIN pg_catalog.pg_namespace AS n ON c.relnamespace = n.oid
-    WHERE
-        n.nspname NOT IN ('pg_catalog', 'information_schema')
-        AND n.nspname !~ '^pg_toast'
-        AND n.nspname !~ '^pg_temp'
-        AND (c.relkind = 'r' OR c.relkind = 'p')
-        AND c.relacl IS NOT null
-        -- Exclude tables owned by extensions
-        AND NOT EXISTS (
-            SELECT depend.objid
-            FROM pg_catalog.pg_depend AS depend
-            WHERE
-                depend.classid = 'pg_class'::REGCLASS
-                AND depend.objid = c.oid
-                AND depend.deptype = 'e'
-        )
-)
-
-SELECT
-    pa.table_name::TEXT,
-    pa.table_schema_name::TEXT,
-    COALESCE(grantee_role.rolname, '')::TEXT AS grantee,
-    pa.privilege_type::TEXT AS privilege,
-    pa.is_grantable
-FROM parsed_acl AS pa
-LEFT JOIN pg_catalog.pg_roles AS grantee_role
-    ON pa.grantee_oid = grantee_role.oid
--- Exclude privileges granted to the table owner (these are implicit)
-WHERE pa.grantee_oid != pa.owner_oid OR pa.grantee_oid = 0
-ORDER BY pa.table_schema_name, pa.table_name, grantee, pa.privilege_type"#;
-
 // ---------------------------------------------------------------------------
 // Fetching
 
@@ -1097,18 +1005,6 @@ pub async fn get_schema(db: &PgPool, include: &[String]) -> Res<Schema> {
 async fn unsupported(f: &Fetcher<'_>) -> Res<()> {
     let mut found: Vec<String> = Vec::new();
     let mut add = |kind: &str, schema: &str, name: &str| found.push(format!("{kind} {}", build_name_from_unescaped(name, schema).get_fq_escaped_name()));
-    for r in f.rows(GET_POLICIES).await? {
-        let schema: String = r.try_get("owning_table_schema_name")?;
-        if f.keep(&schema) {
-            add("policy on", &schema, &r.try_get::<String, _>("owning_table_name")?);
-        }
-    }
-    for r in f.rows(GET_TABLE_PRIVILEGES).await? {
-        let schema: String = r.try_get("table_schema_name")?;
-        if f.keep(&schema) {
-            add("privileges on table", &schema, &r.try_get::<String, _>("table_name")?);
-        }
-    }
     for r in f.rows(GET_TABLES).await? {
         let schema: String = r.try_get("table_schema_name")?;
         if !f.keep(&schema) {
@@ -1118,9 +1014,6 @@ async fn unsupported(f: &Fetcher<'_>) -> Res<()> {
         let partitioned = !r.try_get::<String, _>("partition_key_def")?.is_empty() || !r.try_get::<String, _>("parent_table_name")?.is_empty();
         if partitioned {
             add("partitioned table or partition", &schema, &name);
-        }
-        if r.try_get::<bool, _>("rls_enabled")? || r.try_get::<bool, _>("rls_forced")? {
-            add("row level security on", &schema, &name);
         }
     }
     if !found.is_empty() {

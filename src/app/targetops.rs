@@ -5,12 +5,20 @@ use crate::changeset::NodeChange;
 use crate::fsys::MapFs;
 use crate::model::{nil_vec, Pos};
 use crate::postgres::{Stmt, Target};
-use crate::state::{DriftItem, TargetState};
+use crate::state::{DriftItem, NodeState, TargetState};
 use crate::tree::{self, Change};
 use std::collections::BTreeMap;
 
 fn target_down(e: impl std::fmt::Display) -> Errors {
     fail(CODE_TARGET_DOWN, e.to_string(), "")
+}
+
+pub(super) fn recorded_managed(stored: &BTreeMap<String, NodeState>) -> postgres::Managed {
+    let mut m = postgres::Managed::new();
+    for (id, s) in stored {
+        postgres::add_managed(&mut m, id, &s.managed);
+    }
+    m
 }
 
 /// One node's applied migration hash (data app contract, PRD 11).
@@ -94,7 +102,7 @@ impl Project {
         let o = DesiredOptions { profile, ..Default::default() };
         let d = self.resolve_desired(&o).await?;
         let declared = |id: &str| stored.contains_key(id) || d.loaded.schema.nodes.contains_key(id);
-        let live = postgres::read_catalog(&t.db, Some(&declared)).await.map_err(target_down)?;
+        let live = postgres::read_target(&t.db, Some(&declared), Some(&recorded_managed(&stored))).await.map_err(target_down)?;
         let mut r = StatusResult {
             target: db.into(), current: ts, nodes: stored.len(),
             drift: state::drift(&stored, &postgres::live_hashes(&live), &postgres::parents(&live), &self.cfg.drift_ignore()),
@@ -154,7 +162,12 @@ impl Project {
         let (stored, _) = t.read().await.map_err(target_down)?;
         let declared_fn = |id: &str| stored.contains_key(id) || wt.schema.nodes.contains_key(id);
         let declared: postgres::Declared = if !wt.schema.nodes.is_empty() || !stored.is_empty() { Some(&declared_fn) } else { None };
-        let live = postgres::read_catalog(&t.db, declared).await.map_err(target_down)?;
+        let managed = (!wt.schema.statements.is_empty()).then(|| {
+            let mut m = recorded_managed(&stored);
+            m.extend(postgres::managed_by(&wt.schema));
+            m
+        });
+        let live = postgres::read_target(&t.db, declared, managed.as_ref()).await.map_err(target_down)?;
         let order = live.graph.order().map_err(|e| fail(CODE_CLONE_FAILED, e.to_string(), ""))?;
         let ignore = self.cfg.drift_ignore();
         let keep = |id: &str| !state::ignored(id, &ignore);
@@ -203,8 +216,13 @@ impl Project {
                 .map_err(|e| prefix(e, "rendering the target: "))?;
             let by_main: BTreeMap<&str, &Stmt> = rendered.iter().map(|st| (st.main.as_str(), st)).collect();
             let mut changed = BTreeSet::new();
+            let mut regrant = BTreeSet::new();
             for ch in tree::diff(Some(&wt.tree), &live_l.tree) {
-                changed.insert(ch.id.clone());
+                if !tree::only_security(wt.tree.nodes.get(&ch.id), live_l.tree.nodes.get(&ch.id)) {
+                    changed.insert(ch.id.clone());
+                }
+                let column = live_l.tree.nodes.get(&ch.id).filter(|n| n.kind == crate::model::Kind::Column);
+                regrant.insert(column.map_or_else(|| ch.id.clone(), |n| n.parent.clone()));
                 res.changed.push(ch.id);
             }
             let mut placed = BTreeSet::new();
@@ -227,10 +245,11 @@ impl Project {
                 };
                 files.insert(file, text);
             }
-            // A changed function's privileges come from the target: drop its
-            // GRANT/REVOKE statements and write the target's after it. A
-            // statement that names several functions takes all of them along.
-            let mut regrant: BTreeSet<String> = changed.iter().filter(|id| placed.contains(*id) && (id.starts_with("function:") || id.starts_with("procedure:"))).cloned().collect();
+            // A changed object's privileges and row level security come from
+            // the target: drop its GRANT, REVOKE and ALTER statements and
+            // write the target's after it. A statement that names several
+            // objects takes all of them along.
+            regrant.retain(|id| placed.contains(id));
             let mut grew = true;
             while grew {
                 grew = false;
@@ -243,7 +262,7 @@ impl Project {
                     }
                 }
             }
-            let mut home: BTreeMap<String, String> = BTreeMap::new(); // function -> the file that declares it
+            let mut home: BTreeMap<String, String> = BTreeMap::new(); // object -> the file that declares it
             for st in &wt.schema.statements {
                 if regrant.contains(&st.nodes[0].id) {
                     home.insert(st.nodes[0].id.clone(), st.pos.file.clone());

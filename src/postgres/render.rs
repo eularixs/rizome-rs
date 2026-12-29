@@ -12,7 +12,7 @@ pub struct Stmt {
     pub nodes: Vec<String>,
     pub sql: String,    // without trailing semicolon
     pub file: String,   // suggested state file, e.g. tables/account.sql
-    pub target: String, // GRANT/REVOKE statements: the function they apply to
+    pub target: String, // GRANT/REVOKE statements: the object they apply to
 }
 
 /// Source annotations of a node (None if none).
@@ -71,8 +71,11 @@ impl Catalog {
             if let Some(st) = self.render_node(id, keep, ann) {
                 let file = st.file.clone();
                 out.push(st);
-                if let Some(f) = self.functions.get(id).filter(|f| !f.acl.is_empty()) {
-                    out.push(Stmt { kind: "grant".into(), sql: f.grant_sql().join(";\n"), file, target: id.clone(), ..Default::default() });
+                let grant = |sql: String| Stmt { kind: "grant".into(), sql, file: file.clone(), target: id.clone(), ..Default::default() };
+                out.extend(self.tables.get(id).iter().flat_map(|t| t.rls_statements()).map(grant));
+                let sqls = self.privilege_sql(id, keep);
+                if !sqls.is_empty() {
+                    out.push(grant(sqls.join(";\n")));
                 }
             }
         }
@@ -148,6 +151,13 @@ impl Catalog {
             }
             return Some(Stmt { kind: Kind::Table.to_string(), main: id.to_string(), nodes, sql: format!("{head}{sql}"),
                 file: in_schema(&t.schema, &format!("tables/{}.sql", t.name)), ..Default::default() });
+        }
+        if let Some(p) = self.publications.get(id) {
+            let p = self.kept_publication(p, keep);
+            return one(Kind::Publication, p.create_sql(), format!("publications/{}.sql", p.name));
+        }
+        if let Some(p) = self.policies.get(id) {
+            return one(Kind::Policy, p.create_sql(), in_schema(&p.table_schema, &format!("tables/{}.sql", p.table_name)));
         }
         if let Some(ix) = self.indexes.get(id) {
             let file = match self.matviews.get(&ix.table) {

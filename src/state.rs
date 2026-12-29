@@ -159,6 +159,8 @@ pub struct NodeState {
     #[serde(default, skip_serializing_if = "is_empty")]
     pub changeset: String,
     pub applied_at: String, // RFC 3339
+    #[serde(default, skip_serializing_if = "is_empty")]
+    pub managed: String,
 }
 
 /// rizome_migration.target
