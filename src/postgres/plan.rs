@@ -345,17 +345,25 @@ impl Catalog {
             return format!("DROP TRIGGER {} ON {}", quote_ident(&id[id.rfind('.').map_or(0, |i| i + 1)..]), qname(&t.schema, &t.name));
         }
         if self.functions.contains_key(id) {
-            return format!("DROP FUNCTION {}", id.strip_prefix("function:").unwrap_or(id));
+            let rest = id.strip_prefix("function:").unwrap_or(id);
+            let (name, args) = rest.split_at(rest.find('(').unwrap_or(rest.len()));
+            let (schema, name) = name.split_once('.').unwrap_or((DEFAULT_SCHEMA, name));
+            return format!("DROP FUNCTION {}.{}{args}", quote_ident(schema), quote_ident(name));
         }
         if let Some(s) = self.schemas.get(id) {
             return format!("DROP SCHEMA {}", quote_ident(&s.name));
         }
         if self.indexes.contains_key(id) {
-            let rest = id.strip_prefix("index:").unwrap_or(id);
-            return format!("DROP INDEX {}", rest.strip_prefix(&format!("{DEFAULT_SCHEMA}.")).unwrap_or(rest));
+            return format!("DROP INDEX {}", index_name(id));
         }
         String::new()
     }
+}
+
+pub(super) fn index_name(id: &str) -> String {
+    let rest = id.strip_prefix("index:").unwrap_or(id);
+    let (schema, name) = rest.split_once('.').unwrap_or((DEFAULT_SCHEMA, rest));
+    qname(schema, name)
 }
 
 pub fn first_line(s: &str) -> String {

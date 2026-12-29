@@ -1,7 +1,7 @@
 //! Targets: the engine state recorded in each database (schema
 //! rizome_migration), the advisory lock and the apply executor.
 
-use super::{first_line, open_pool, read_catalog, read_catalog_tx, Catalog, Declared, Plan, Res, Step, DEFAULT_SCHEMA, STATE_SCHEMA};
+use super::{first_line, open_pool, read_catalog, read_catalog_tx, Catalog, Declared, Plan, Res, Step, STATE_SCHEMA};
 use crate::db::{self, PgConnection, PgPool, PoolConnection, Row};
 use crate::graph;
 use crate::state::{NodeState, TargetState};
@@ -180,8 +180,7 @@ impl Session {
     async fn run_online(&mut self, st: &Step) -> Res<()> {
         for q in &st.statements {
             if let Err(e) = db::raw_sql(q).execute(&mut *self.conn).await {
-                let name = st.node.strip_prefix("index:").unwrap_or(&st.node);
-                let name = name.strip_prefix(&format!("{DEFAULT_SCHEMA}.")).unwrap_or(name).to_string();
+                let name = super::plan::index_name(&st.node);
                 let invalid: Option<bool> = db::query_scalar("SELECT NOT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)")
                     .bind(&name).fetch_optional(&mut *self.conn).await.ok().flatten();
                 if invalid == Some(true) {

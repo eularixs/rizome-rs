@@ -91,6 +91,24 @@ async fn plan_no_change() {
     }
 }
 
+#[tokio::test]
+#[ignore]
+async fn drops_quote_names() {
+    for major in majors() {
+        let s = postgres::start_scratch("", major).await.unwrap();
+        let sch = schema_of("CREATE TABLE \"Post\" (id int PRIMARY KEY, title text);
+CREATE INDEX \"Post_title\" ON \"Post\" (title);
+CREATE FUNCTION public.\"rz_access_Post\"(a int) RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT 'x'::text$$;");
+        let t = built(&s, &sch).await;
+        let cat = postgres::read_catalog(&t.db, None).await.unwrap();
+        for id in ["index:public.Post_title", "function:public.rz_access_Post(integer)"] {
+            let sql = cat.drop_sql(id);
+            rizome::db::raw_sql(&sql).execute(&t.db).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        t.drop_db().await;
+    }
+}
+
 /// The nodes, plan, cost and hazards of a changeset file.
 fn changeset(slug: &str) -> (BTreeSet<String>, String, String, String) {
     let text = std::fs::read_to_string(root().join(format!("testdata/acme-db/changes/{slug}.change"))).unwrap();
