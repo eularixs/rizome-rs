@@ -66,10 +66,14 @@ pub struct Target {
 
 /// Reads dir/rizome.hcl.
 pub fn load(dir: &Path) -> Result<Config, String> {
+    read(dir, false)
+}
+
+pub(crate) fn read(dir: &Path, untrusted: bool) -> Result<Config, String> {
     let path = dir.join(FILE_NAME);
     let shown = path.display().to_string();
     let src = std::fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?;
-    let f = hclfile::parse(&shown, &src, true)?;
+    let f = if untrusted { hclfile::parse_hiding_env(&shown, &src)? } else { hclfile::parse(&shown, &src, true)? };
     let mut c = Config { dir: dir.to_path_buf(), ..Default::default() };
     let projects = f.blocks("project");
     if projects.len() != 1 {

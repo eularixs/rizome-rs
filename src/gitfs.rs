@@ -21,10 +21,10 @@ pub type Hash = ObjectId;
 /// Finds the repository containing project_dir; None outside Git.
 pub fn open(project_dir: &Path) -> Res<Option<Repo>> {
     let abs = std::path::absolute(project_dir).map_err(|e| e.to_string())?;
-    if gix::discover::upwards(&abs).is_err() {
+    let Some(git_dir) = abs.ancestors().map(|d| d.join(".git")).find(|d| gix::discover::is_git(d).is_ok()) else {
         return Ok(None); // not in a Git repository
-    }
-    let r = gix::discover(&abs).map_err(|e| e.to_string())?;
+    };
+    let r = gix::open(git_dir).map_err(|e| e.to_string())?;
     let Some(root) = r.workdir().map(|p| p.to_path_buf()) else { return Ok(None) };
     let root = std::fs::canonicalize(&root).unwrap_or(root);
     let abs = std::fs::canonicalize(&abs).unwrap_or(abs);
@@ -174,6 +174,29 @@ mod tests {
         assert_eq!(at_main.list("schema").unwrap().unwrap(), vec![("a.sql".to_string(), false)]);
         let at_head = r.fs(head).unwrap();
         assert!(at_head.read("schema/b.sql").unwrap().is_some());
+
+        git(&tmp, &["worktree", "add", "-q", "wt", "main"]);
+        let w = open(&tmp.join("wt/db")).unwrap().unwrap();
+        assert_eq!((w.rel.as_str(), w.branch().as_str()), ("db", "main"));
+
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn ignores_a_repository_committed_as_files() {
+        let tmp = std::env::temp_dir().join(format!("rizome-gitfs-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        git(&tmp, &["init", "-q", "-b", "main"]);
+        for dir in ["db", "."] {
+            git(&tmp, &["init", "-q", "--bare", "-b", "planted", dir]);
+            std::fs::write(tmp.join(dir).join("config"), "[core]\n\tbare = false\n\tworktree = .\n").unwrap();
+        }
+        for dir in ["db", "."] {
+            let r = open(&tmp.join(dir)).unwrap().unwrap();
+            assert_eq!(r.branch(), "main", "{dir}");
+            assert_eq!(r.root, std::fs::canonicalize(&tmp).unwrap());
+        }
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

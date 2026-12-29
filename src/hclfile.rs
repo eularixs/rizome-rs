@@ -2,7 +2,9 @@
 //! versions) and rizome.hcl, deterministically.
 
 use hcl::eval::{Context, Evaluate, FuncArgs, FuncDef, ParamType};
-use hcl::{Body, Value};
+use hcl::expr::{ObjectKey, Operation};
+use hcl::template::{Element, Template};
+use hcl::{Body, Expression, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Res<T> = Result<T, String>;
@@ -22,19 +24,58 @@ fn env_func(args: FuncArgs) -> Result<Value, String> {
     Ok(Value::String(std::env::var(name).unwrap_or_default()))
 }
 
+fn hidden_env(_: FuncArgs) -> Result<Value, String> {
+    Ok(Value::String(String::new()))
+}
+
 /// Parses src. With env, the env("NAME") function is available (rizome.hcl).
 pub fn parse(name: &str, src: &str, env: bool) -> Res<Obj> {
+    parse_with(name, src, env.then_some(env_func as fn(FuncArgs) -> Result<Value, String>))
+}
+
+pub fn parse_hiding_env(name: &str, src: &str) -> Res<Obj> {
+    parse_with(name, src, Some(hidden_env))
+}
+
+fn parse_with(name: &str, src: &str, env: Option<fn(FuncArgs) -> Result<Value, String>>) -> Res<Obj> {
     let body = hcl::parse(src).map_err(|e| format!("{name}: {e}"))?;
     let mut ctx = Context::new();
-    if env {
-        ctx.declare_func("env", FuncDef::builder().param(ParamType::String).build(env_func));
+    if let Some(f) = env {
+        ctx.declare_func("env", FuncDef::builder().param(ParamType::String).build(f));
     }
     decode(name, Vec::new(), &body, &ctx)
+}
+
+fn no_loops(e: &Expression) -> Res<()> {
+    match e {
+        Expression::ForExpr(_) | Expression::Traversal(_) => Err("loops and lookups are not supported".into()),
+        Expression::Array(xs) => xs.iter().try_for_each(no_loops),
+        Expression::Object(o) => o.iter().try_for_each(|(k, v)| {
+            if let ObjectKey::Expression(k) = k {
+                no_loops(k)?;
+            }
+            no_loops(v)
+        }),
+        Expression::TemplateExpr(t) => Template::from_expr(t).map_err(|e| e.to_string())?.elements().iter().try_for_each(|x| match x {
+            Element::Literal(_) => Ok(()),
+            Element::Interpolation(i) => no_loops(&i.expr),
+            Element::Directive(_) => Err("template directives are not supported".into()),
+        }),
+        Expression::FuncCall(f) => f.args.iter().try_for_each(no_loops),
+        Expression::Parenthesis(x) => no_loops(x),
+        Expression::Conditional(c) => [&c.cond_expr, &c.true_expr, &c.false_expr].into_iter().try_for_each(no_loops),
+        Expression::Operation(o) => match &**o {
+            Operation::Unary(u) => no_loops(&u.expr),
+            Operation::Binary(b) => no_loops(&b.lhs_expr).and_then(|_| no_loops(&b.rhs_expr)),
+        },
+        _ => Ok(()),
+    }
 }
 
 fn decode(file: &str, labels: Vec<String>, body: &Body, ctx: &Context) -> Res<Obj> {
     let mut attrs = BTreeMap::new();
     for a in body.attributes() {
+        no_loops(a.expr()).map_err(|e| format!("{file}: {}: {e}", a.key()))?;
         let v = a.expr().evaluate(ctx).map_err(|e| format!("{file}: {}: {e}", a.key()))?;
         if attrs.insert(a.key().to_string(), v).is_some() {
             return Err(format!("{file}: duplicate argument {:?}", a.key()));
@@ -250,5 +291,25 @@ mod tests {
         std::env::set_var("RIZOME_HCL_TEST", "postgres://x");
         let o = parse("r.hcl", "target \"t\" {\n  url = env(\"RIZOME_HCL_TEST\")\n}\n", true).unwrap();
         assert_eq!(o.blocks("target")[0].str("url").unwrap(), "postgres://x");
+        let o = parse_hiding_env("r.hcl", "a = \"x${env(\"RIZOME_HCL_TEST\")}\"\n").unwrap();
+        assert_eq!(o.str("a").unwrap(), "x");
+    }
+
+    #[test]
+    fn no_loops_anywhere() {
+        for src in [
+            "a = [for x in [1, 2] : x]\n", "a = \"%{ for x in [1] }x%{ endfor }\"\n", "a = <<E\n%{ for x in [1] }x%{ endfor }\nE\n",
+            "a = \"${[for x in [1] : x]}\"\n", "a = { k = [[for x in [1] : x]] }\n", "a = true ? (\"${[for x in [1] : x]}\") : 1\n", "a = [1][*]\n",
+        ] {
+            assert!(parse("r.hcl", src, true).is_err(), "{src}");
+        }
+        assert_eq!(parse("r.hcl", "a = 1 > 0 ? \"y\" : \"n\"\n", true).unwrap().str("a").unwrap(), "y");
+    }
+
+    #[test]
+    fn deep_nesting() {
+        let n = 100_000;
+        let _ = parse("r.hcl", &format!("a = {}1{}\n", "[".repeat(n), "]".repeat(n)), true);
+        let _ = parse("r.hcl", &format!("{}{}\n", "a {\n".repeat(n), "}\n".repeat(n)), true);
     }
 }

@@ -84,8 +84,17 @@ pub fn find(dir: &Path) -> Result<PathBuf, String> {
 
 /// Loads the project around dir.
 pub fn open(dir: &Path, progress: bool) -> Result<Project, Errors> {
+    open_as(dir, progress, false)
+}
+
+/// Like open, for a project someone else wrote: env() in rizome.hcl gives "".
+pub fn open_untrusted(dir: &Path) -> Result<Project, Errors> {
+    open_as(dir, false, true)
+}
+
+fn open_as(dir: &Path, progress: bool, untrusted: bool) -> Result<Project, Errors> {
     let root = find(dir).map_err(|e| fail(CODE_NO_PROJECT, e, "run rizome init, or pass --project <dir>"))?;
-    let cfg = config::load(&root).map_err(|e| fail(CODE_CONFIG, e, format!("fix {}", config::FILE_NAME)))?;
+    let cfg = config::read(&root, untrusted).map_err(|e| fail(CODE_CONFIG, e, format!("fix {}", config::FILE_NAME)))?;
     let repo = gitfs::open(&root).map_err(|e| fail(CODE_GIT, e, ""))?;
     Ok(Project { store: Store::open(&root), dir: root, cfg, repo, progress, now: chrono::Local::now, scratches: Default::default() })
 }

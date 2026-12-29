@@ -134,8 +134,13 @@ impl Scratch {
         rand::thread_rng().fill_bytes(&mut b);
         let name = format!("rizome_{}", hex::encode(b));
         let mut admin = connect(&self.url).await?;
-        db::raw_sql(&format!("CREATE DATABASE {name}")).execute(&mut admin).await
-            .map_err(|e| format!("create scratch database: {e}"))?;
+        for sql in [
+            format!("CREATE DATABASE {name} ALLOW_CONNECTIONS false"),
+            format!("REVOKE ALL ON DATABASE {name} FROM PUBLIC"),
+            format!("ALTER DATABASE {name} ALLOW_CONNECTIONS true"),
+        ] {
+            db::raw_sql(&sql).execute(&mut admin).await.map_err(|e| format!("create scratch database: {e}"))?;
+        }
         db::close(admin).await;
         let mut u = url::Url::parse(&self.url)?;
         u.set_path(&format!("/{name}"));

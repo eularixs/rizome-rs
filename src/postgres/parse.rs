@@ -142,17 +142,28 @@ fn split_statements(toks: &[Token]) -> Vec<Vec<Token>> {
     let mut out = Vec::new();
     let mut cur = Vec::new();
     let mut atomic = 0i32;
-    for (i, t) in toks.iter().enumerate() {
-        if t.kind == TokKind::Ident && t.val == "atomic" && i > 0 && toks[i - 1].is("begin") {
-            atomic = 1;
-        } else if atomic > 0 && t.kind == TokKind::Ident {
-            match t.val.as_str() {
-                "case" => atomic += 1,
-                "end" => atomic -= 1,
-                _ => {}
+    let mut depth = 0i32;
+    let mut prev: Option<&Token> = None;
+    for t in toks {
+        if atomic > 0 {
+            let name = prev.is_some_and(|p| p.is("as") || p.is_punct("."));
+            if !name && t.is("case") {
+                atomic += 1;
+            } else if !name && t.is("end") {
+                atomic -= 1;
             }
+        } else if t.is_punct("(") {
+            depth += 1;
+        } else if t.is_punct(")") {
+            depth -= 1;
+        } else if t.is("atomic") && prev.is_some_and(|p| p.is("begin")) && depth == 0 && creates_routine(&cur) {
+            atomic = 1;
+        }
+        if t.kind != TokKind::Comment {
+            prev = Some(t);
         }
         if t.is_punct(";") && atomic == 0 {
+            depth = 0;
             out.push(std::mem::take(&mut cur));
             continue;
         }
@@ -160,6 +171,12 @@ fn split_statements(toks: &[Token]) -> Vec<Vec<Token>> {
     }
     out.push(cur);
     out
+}
+
+fn creates_routine(stmt: &[Token]) -> bool {
+    let mut words = stmt.iter().filter(|t| t.kind != TokKind::Comment);
+    words.next().is_some_and(|t| t.is("create"))
+        && words.find(|t| !t.is("or") && !t.is("replace")).is_some_and(|t| t.is("function") || t.is("procedure"))
 }
 
 struct Parser<'a> {
@@ -965,6 +982,15 @@ mod tests {
         let (_, errs) = ids("ALTER TABLE x ADD COLUMN y int; INSERT INTO x VALUES (1);");
         let codes: Vec<_> = errs.iter().map(|e| e.code.as_str()).collect();
         assert_eq!(codes, vec!["FORBIDDEN_STATEMENT", "FORBIDDEN_STATEMENT"]);
+    }
+
+    #[test]
+    fn begin_atomic_only_groups_a_routine_body() {
+        let count = |src: &str| split_statements(&super::lex(src).unwrap()).iter().filter(|s| !s.is_empty()).count();
+        assert_eq!(count("CREATE OR REPLACE FUNCTION f(a int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN a > 0 THEN 1 END; SELECT 2; END; CREATE TABLE t (id int);"), 2);
+        assert_eq!(count("CREATE VIEW v AS SELECT begin atomic FROM t; RESET ALL;"), 2);
+        assert_eq!(count("CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN (SELECT begin atomic FROM t); RESET ALL;"), 2);
+        assert_eq!(count("CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS /* x */ case; END; RESET ALL;"), 2);
     }
 
     #[test]
