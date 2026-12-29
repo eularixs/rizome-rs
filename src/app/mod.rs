@@ -10,10 +10,16 @@ mod targetops;
 mod tooling;
 mod render;
 mod verify;
+mod feature;
 mod gates;
+mod matrix;
+mod rollback;
 mod triggers;
 
+pub use feature::*;
 pub use gates::*;
+pub use matrix::*;
+pub use rollback::*;
 pub use triggers::*;
 pub use apply::*;
 pub use branch::*;

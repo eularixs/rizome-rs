@@ -130,6 +130,35 @@ impl Repo {
         Ok(())
     }
 
+    /// Calls found with the files of the project folder dir as of each commit
+    /// from HEAD, newest first, until it returns true. A shallow clone stops
+    /// where its history ends.
+    pub fn history(&self, dir: &str, mut found: impl FnMut(&MapFs) -> bool) -> Res<()> {
+        use gix::revision::walk::Sorting;
+        use gix::traverse::commit::simple::CommitTimeOrder;
+        let r = self.local();
+        let dir: Vec<&str> = dir.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        let path: Vec<&str> = self.rel.split('/').filter(|p| !p.is_empty()).chain(dir.iter().copied()).collect();
+        let walk = r.rev_walk([self.head()?]).sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst)).all().map_err(|e| e.to_string())?;
+        let mut seen = std::collections::BTreeSet::new();
+        for info in walk {
+            let Ok(info) = info else { break };
+            let commit = r.find_commit(info.id).map_err(|e| e.to_string())?;
+            let tree = commit.tree().map_err(|e| e.to_string())?;
+            let Some(entry) = tree.lookup_entry(path.iter().copied()).map_err(|e| e.to_string())? else { continue };
+            let id = entry.object_id();
+            if !entry.mode().is_tree() || !seen.insert(id) {
+                continue;
+            }
+            let mut out = BTreeMap::new();
+            Self::walk(&r, id, &dir.iter().map(|p| format!("{p}/")).collect::<String>(), "", &mut out)?;
+            if found(&MapFs(out)) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// The configured user.name (or "").
     pub fn user(&self) -> String {
         self.local().config_snapshot().string("user.name").map(|s| s.to_string()).unwrap_or_default()

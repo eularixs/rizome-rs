@@ -178,6 +178,7 @@ fn short(mut f: Flag, c: char) -> Flag {
 #[derive(Clone, Copy)]
 enum Args {
     Any,
+    Zero,
     Max(usize),
     Exact(usize),
 }
@@ -281,14 +282,24 @@ fn root() -> Cmd {
             cmd("keygen [<name>]", "Create an ed25519 key pair for signing bundles", Max(1), vec![]),
             cmd("init [<dir>]", "Create rizome.hcl, folders, .gitignore, CI, hook and agent skill", Max(1), vec![
                 str_flag("name", "project name (default: the directory name)"),
-                flag("ci", FlagKind::Str, "none", "CI template: github, gitlab or none"),
+                flag("ci", FlagKind::Str, "none", "CI template: github, gitlab, bitbucket, script or none"),
                 flag("hooks", FlagKind::Str, "none", "pre-push hook: git, lefthook or none"),
                 flag("agents", FlagKind::Str, "none", "agent rules: claude,cursor,codex or none"),
             ]),
             group("hooks", "Pre-push hook", vec![
                 cmd("install", "(Re)install the pre-push hook after a clone", Any, vec![flag("kind", FlagKind::Str, "git", "git or lefthook")]),
             ]),
-            group("ci", "CI templates", vec![cmd("init <github|gitlab>", "Add or regenerate the CI template", Exact(1), vec![])]),
+            group("ci", "CI templates", vec![cmd("init <github|gitlab|bitbucket|script>", "Add or regenerate the CI template", Exact(1),
+                vec![bool_flag("release", "github: add the release workflow for tags <profile>/<x.y.z>")])]),
+            cmd("feature <label>", "Nodes with a feature label", Exact(1), vec![]),
+            cmd("matrix", "Nodes per target: same, differs, missing or unreachable", Zero, vec![str_flag("profile", "limit to a profile's nodes")]),
+            group("profile", "Profiles", vec![
+                cmd("rollback <profile> <revision>", "Restore the selection of an earlier revision from Git history", Exact(2), vec![]),
+            ]),
+            group("skills", "Agent skill and rule files", vec![
+                cmd("update", "Refresh the agent files that exist, keeping the local section", Zero,
+                    vec![str_flag("agents", "claude,cursor,codex (default: every one that exists)")]),
+            ]),
             cmd("render --format sql|hcl|mermaid-erd|mermaid-graph", "Other views of the model", Any, vec![
                 flag("format", FlagKind::Str, "sql", "sql, hcl, mermaid-erd or mermaid-graph"),
                 str_flag("profile", "limit to a profile"),
@@ -530,6 +541,9 @@ fn parse(root: &Cmd, args: &[String]) -> Parse {
         return Parse::Help(p.path);
     }
     match c.args {
+        Args::Zero if !p.args.is_empty() => {
+            return Parse::Err(format!("unknown command {:?} for {:?}", p.args[0], format!("rizome {}", p.path.join(" "))));
+        }
         Args::Max(n) if p.args.len() > n => return Parse::Err(format!("accepts at most {n} arg(s), received {}", p.args.len())),
         Args::Exact(n) if p.args.len() != n => return Parse::Err(format!("accepts {n} arg(s), received {}", p.args.len())),
         _ => {}
@@ -707,6 +721,10 @@ async fn dispatch(p: Parsed) -> i32 {
         "render" => render(&g, &p).await,
         "pr-comment" => pr_comment(&g, &p).await,
         "scratch stop" => scratch_stop(&g, &p).await,
+        "feature" => feature(&g, &p).await,
+        "matrix" => matrix(&g, &p).await,
+        "profile rollback" => profile_rollback(&g, &p),
+        "skills update" => skills_update(&g, &p),
         other => unreachable!("command {other}"),
     }
 }
@@ -1159,7 +1177,7 @@ fn hooks_install(g: &G, a: &Parsed) -> i32 {
 fn ci_init(g: &G, a: &Parsed) -> i32 {
     let o = g.out("ci init");
     let p = open!(g, o);
-    let path = try_app!(o, p.install_ci(&a.arg(0)));
+    let path = try_app!(o, p.install_ci(&a.arg(0), a.bool("release")));
     let res = BTreeMap::from([("file", path.as_str())]);
     o.done(Some(&res), &vec![], false, |w| {
         let _ = writeln!(w, "wrote {path}");
@@ -1216,6 +1234,59 @@ async fn scratch_stop(g: &G, a: &Parsed) -> i32 {
     }
     o.done::<()>(None, &vec![], false, |w| {
         let _ = writeln!(w, "removed rizome-scratch-{major}");
+    }, "")
+}
+
+async fn feature(g: &G, a: &Parsed) -> i32 {
+    let o = g.out("feature");
+    let p = open!(g, o);
+    let r = try_app!(o, p.feature(&a.arg(0)).await);
+    o.done(Some(&r), &vec![], false, |w| {
+        let _ = writeln!(w, "feature {} ({}):", r.feature, r.nodes.len());
+        table(w, &r.nodes.iter().map(|n| vec![n.node.clone(), n.kind.to_string(), n.file.clone()]).collect::<Vec<_>>());
+    }, "")
+}
+
+async fn matrix(g: &G, a: &Parsed) -> i32 {
+    let mut o = g.out("matrix");
+    let p = open!(g, o);
+    let r = try_app!(o, p.matrix(&a.str("profile")).await);
+    o.warnings = r.warnings.clone();
+    o.done(Some(&r), &vec![], false, |w| {
+        let mut rows = vec![std::iter::once("node".to_string()).chain(r.targets.iter().cloned()).collect::<Vec<_>>()];
+        for n in &r.nodes {
+            rows.push(std::iter::once(n.node.clone()).chain(r.targets.iter().map(|t| n.cells[t].clone())).collect());
+        }
+        table(w, &rows);
+    }, "")
+}
+
+fn profile_rollback(g: &G, a: &Parsed) -> i32 {
+    let o = g.out("profile rollback");
+    let Ok(revision) = a.arg(1).parse::<i64>() else {
+        return o.fail(&app::fail(app::CODE_BAD_INPUT, format!("revision {} is not a number", a.arg(1)),
+            format!("rizome profile rollback {} 1", a.arg(0))));
+    };
+    let p = open!(g, o);
+    let r = try_app!(o, p.rollback_profile(&a.arg(0), revision));
+    o.done(Some(&r), &vec![], false, |w| {
+        let _ = writeln!(w, "profile {}: restored the selection of revision {} as revision {} ({})", r.profile, r.restored, r.revision, r.file);
+    }, &format!("rizome resolve {}", r.profile))
+}
+
+fn skills_update(g: &G, a: &Parsed) -> i32 {
+    let o = g.out("skills update");
+    let p = open!(g, o);
+    let agents = a.str("agents");
+    let agents: Vec<String> = if agents.is_empty() { vec![] } else { agents.split(',').map(str::to_string).collect() };
+    let r = try_app!(o, p.update_skills(&agents));
+    o.done(Some(&r), &vec![], false, |w| {
+        if r.written.is_empty() {
+            *w += "no agent files to update\n";
+        }
+        for f in &r.written {
+            let _ = writeln!(w, "wrote {f}");
+        }
     }, "")
 }
 
