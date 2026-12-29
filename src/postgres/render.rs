@@ -150,8 +150,32 @@ impl Catalog {
                 file: in_schema(&t.schema, &format!("tables/{}.sql", t.name)), ..Default::default() });
         }
         if let Some(ix) = self.indexes.get(id) {
-            let t = &self.tables[&ix.table];
-            return one(Kind::Index, ix.def.clone(), in_schema(&t.schema, &format!("tables/{}.sql", t.name)));
+            let file = match self.matviews.get(&ix.table) {
+                Some(v) => in_schema(&v.schema, &format!("matviews/{}.sql", v.name)),
+                None => {
+                    let t = &self.tables[&ix.table];
+                    in_schema(&t.schema, &format!("tables/{}.sql", t.name))
+                }
+            };
+            return one(Kind::Index, ix.def.clone(), file);
+        }
+        if let Some(v) = self.matviews.get(id) {
+            let mut sql = format!("CREATE MATERIALIZED VIEW {}", qname(&v.schema, &v.name));
+            if !v.options.is_empty() {
+                sql += &format!(" WITH ({})", v.options);
+            }
+            sql += &format!(" AS\n{}", v.query);
+            return one(Kind::Matview, sql, in_schema(&v.schema, &format!("matviews/{}.sql", v.name)));
+        }
+        if let Some(e) = self.enums.get(id) {
+            return one(Kind::Enum, e.create_sql(), in_schema(&e.schema, &format!("types/{}.sql", e.name)));
+        }
+        if let Some(d) = self.domains.get(id) {
+            return one(Kind::Domain, d.create_sql(), in_schema(&d.schema, &format!("domains/{}.sql", d.name)));
+        }
+        if let Some(s) = self.sequences.get(id) {
+            let sql = format!("CREATE SEQUENCE {}{}", qname(&s.schema, &s.name), s.options_sql());
+            return one(Kind::Sequence, sql, in_schema(&s.schema, &format!("sequences/{}.sql", s.name)));
         }
         if let Some(v) = self.views.get(id) {
             let mut sql = format!("CREATE VIEW {}", qname(&v.schema, &v.name));
@@ -162,13 +186,15 @@ impl Catalog {
             return one(Kind::View, sql, in_schema(&v.schema, &format!("views/{}.sql", v.name)));
         }
         if let Some(f) = self.functions.get(id) {
+            let kind = f.kind();
+            let what = kind.as_str().to_uppercase();
             let def = f.def.trim();
-            let def = def.replacen("CREATE OR REPLACE FUNCTION public.", "CREATE FUNCTION ", 1);
-            let def = def.replacen("CREATE OR REPLACE FUNCTION ", "CREATE FUNCTION ", 1);
-            let name = id.split_once('(').map(|x| x.0).unwrap_or(id);
-            let name = name.strip_prefix("function:").unwrap_or(name);
+            let def = def.replacen(&format!("CREATE OR REPLACE {what} public."), &format!("CREATE {what} "), 1);
+            let def = def.replacen(&format!("CREATE OR REPLACE {what} "), &format!("CREATE {what} "), 1);
+            let name = f.signature();
+            let name = name.split_once('(').map(|x| x.0).unwrap_or(name);
             let (schema, name) = name.split_once('.').unwrap_or((name, ""));
-            return one(Kind::Function, def, in_schema(schema, &format!("functions/{name}.sql")));
+            return one(kind, def, in_schema(schema, &format!("{}s/{name}.sql", kind.as_str())));
         }
         if let Some(tg) = self.triggers.get(id) {
             let t = &self.tables[&tg.table];
@@ -239,6 +265,32 @@ impl Catalog {
             s += &format!(" {def}");
         }
         s
+    }
+}
+
+impl super::Enum {
+    pub(crate) fn create_sql(&self) -> String {
+        let labels: Vec<String> = self.labels.iter().map(|l| crate::planner::escape_literal(l)).collect();
+        format!("CREATE TYPE {} AS ENUM ({})", qname(&self.schema, &self.name), labels.join(", "))
+    }
+}
+
+impl super::Domain {
+    pub(crate) fn create_sql(&self) -> String {
+        let mut sql = format!("CREATE DOMAIN {} AS {}", qname(&self.schema, &self.name), self.typ);
+        if !self.collation.is_empty() {
+            sql += &format!(" COLLATE {}", quote_ident(&self.collation));
+        }
+        if !self.default.is_empty() {
+            sql += &format!(" DEFAULT {}", self.default);
+        }
+        if self.not_null {
+            sql += " NOT NULL";
+        }
+        for [name, def] in &self.constraints {
+            sql += &format!(" CONSTRAINT {} {def}", quote_ident(name));
+        }
+        sql
     }
 }
 

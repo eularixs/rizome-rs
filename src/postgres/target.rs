@@ -142,22 +142,27 @@ impl Session {
         let _ = db::raw_sql(&format!("SELECT pg_advisory_unlock({LOCK_KEY})")).execute(&mut *self.conn).await;
     }
 
-    /// Runs the plan: the catalog-only step and the state record in one
-    /// transaction, then each online step on its own. A failed CONCURRENTLY
+    /// Runs the plan: new enum labels first, then the catalog-only step and the
+    /// state record in one transaction, then each online step. A failed CONCURRENTLY
     /// build leaves an INVALID index, which is dropped (AP-6).
     pub async fn execute(&mut self, p: &Plan, rec: &Record, declared: Declared<'_>) -> Res<()> {
         db::raw_sql(&state_ddl()).execute(&mut *self.conn).await.map_err(|e| format!("create {STATE_SCHEMA}: {e}"))?;
         let mut online: Vec<&Step> = Vec::new();
+        let mut kept = "nothing was changed: the transaction rolled back";
+        for st in p.steps.iter().filter(|s| s.before) {
+            self.run_before(st, rec, declared).await?;
+            kept = "the transaction rolled back; the new enum labels added before it stay";
+        }
         {
             let mut tx = db::begin(&mut self.conn).await?;
-            for st in &p.steps {
+            for st in p.steps.iter().filter(|s| !s.before) {
                 if st.online {
                     online.push(st);
                     continue;
                 }
                 for q in &st.statements {
                     if let Err(e) = db::raw_sql(q).execute(&mut *tx).await {
-                        return Err(format!("{}: {e} (nothing was changed: the transaction rolled back)", first_line(q)).into());
+                        return Err(format!("{}: {e} ({kept})", first_line(q)).into());
                     }
                 }
             }
@@ -175,6 +180,21 @@ impl Session {
             upsert(&mut self.conn, &cat, rec, &st.node).await?;
         }
         Ok(())
+    }
+
+    async fn run_before(&mut self, st: &Step, rec: &Record, declared: Declared<'_>) -> Res<()> {
+        for q in &st.statements {
+            if let Err(e) = db::raw_sql(q).execute(&mut *self.conn).await {
+                let e = format!("{}: {e}", st.node);
+                self.audit(rec, &format!("failed: {e}")).await;
+                return Err(e.into());
+            }
+        }
+        if !rec.hashes.contains_key(&st.node) {
+            return Ok(());
+        }
+        let cat = read_catalog(&self.db, declared).await?;
+        upsert(&mut self.conn, &cat, rec, &st.node).await
     }
 
     async fn run_online(&mut self, st: &Step) -> Res<()> {

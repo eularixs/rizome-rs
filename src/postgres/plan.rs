@@ -1,7 +1,7 @@
 //! Planner: moves a database from one schema to another (port of
 //! adapters/postgres/plan.go), on top of the pg-schema-diff port in crate::planner.
 
-use super::{qname, quote_ident, read_catalog, sorted_keys, Catalog, Constraint, Declared, Res, Table, TempDB, DEFAULT_SCHEMA};
+use super::{qname, quote_ident, read_catalog, sorted_keys, Catalog, Constraint, Declared, Domain, Enum, Res, Table, TempDB, DEFAULT_SCHEMA};
 use crate::db::{self, Row};
 use crate::model::{self, Error, Errors, Kind};
 use crate::planner::{self, escape_identifier as escape};
@@ -15,7 +15,9 @@ use std::sync::LazyLock;
 pub struct Step {
     pub online: bool, // runs outside the transaction
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub node: String, // online steps: the index node
+    pub node: String, // online steps: the index or enum node
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub before: bool,
     #[serde(default, serialize_with = "crate::model::nil_vec", deserialize_with = "crate::model::null_vec")]
     pub statements: Vec<String>, // without trailing semicolons
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -54,7 +56,8 @@ impl Plan {
         let n = self.steps.len();
         for (i, s) in self.steps.iter().enumerate() {
             if s.online {
-                b += &format!("-- step {} of {n} · outside transaction (@rizome:online)\n", i + 1);
+                let why = if s.before { "new enum labels" } else { "@rizome:online" };
+                b += &format!("-- step {} of {n} · outside transaction ({why})\n", i + 1);
                 for st in &s.statements {
                     b += &format!("{st};\n");
                 }
@@ -75,8 +78,13 @@ const MAX_IDENT: usize = 63;
 // Plan error codes.
 pub const CODE_PLAN_FAILED: &str = "PLAN_FAILED";
 pub const CODE_PLAN_INVALID: &str = "PLAN_INVALID";
+pub const CODE_DOMAIN_TYPE: &str = "DOMAIN_TYPE_CHANGED";
+pub const CODE_ENUM_IN_DOMAIN: &str = "ENUM_IN_DOMAIN";
+
+const RENAMED_ENUM_SUFFIX: &str = "_rz_old";
 
 static CREATE_INDEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+(CONCURRENTLY\s+)?(IF NOT EXISTS\s+)?("?[^\s"]+"?(\."?[^\s"]+"?)?)\s+ON\s+(?:ONLY\s+)?("?[^\s"(]+"?(\."?[^\s"(]+"?)?)"#).unwrap());
+static TYPE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(CREATE|ALTER|DROP)\s+TYPE\s").unwrap());
 static EXT_UPDATE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*ALTER\s+EXTENSION\s+\S+\s+UPDATE").unwrap());
 static EXT_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)^(\s*CREATE\s+EXTENSION\s.*?)\s+VERSION\s+"[^"]*""#).unwrap());
 
@@ -102,29 +110,39 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
     }
     let from_cat = read_catalog(&from.db, declared).await.map_err(|e| fail(e.to_string()))?;
 
+    let kinds = diff_kinds(&from_cat, &to_cat)?;
+
     // Pass 1 (AP-4): drop dependents of nodes whose interface changes or
     // that go away; pass 2 recreates them.
-    let changed: Vec<String> = from_cat.graph.nodes.iter()
-        .filter(|(id, n)| to_cat.graph.nodes.get(*id).is_none_or(|m| m.iface != n.iface))
-        .map(|(id, _)| id.clone()).collect(); // sorted
-    let order = from_cat.graph.order().map_err(|e| fail(e.to_string()))?;
+    let mut changed: Vec<String> = Vec::new(); // sorted
     let mut drop_set: BTreeMap<String, bool> = BTreeMap::new();
+    for (id, n) in &from_cat.graph.nodes {
+        let m = to_cat.graph.nodes.get(id);
+        let rebuilt = n.kind == Kind::Matview && m.is_some_and(|m| m.def != n.def);
+        if rebuilt || m.is_none_or(|m| m.iface != n.iface) {
+            changed.push(id.clone());
+        }
+        if rebuilt {
+            drop_set.insert(id.clone(), true);
+        }
+    }
+    let order = from_cat.graph.order().map_err(|e| fail(e.to_string()))?;
     let mut deps = Vec::new();
     for id in &changed {
         deps.extend(from_cat.graph.dependents(std::slice::from_ref(id)));
     }
     for id in deps {
         match from_cat.graph.nodes[&id].kind {
-            Kind::View | Kind::Trigger => {
+            Kind::View | Kind::Matview | Kind::Trigger => {
                 drop_set.insert(id, true);
             }
             Kind::Index => {
                 // Postgres would rebuild it inside the transaction; an online
                 // index is dropped there and rebuilt CONCURRENTLY afterwards.
                 let on = online.contains(&id);
-                drop_set.insert(id, on);
+                *drop_set.entry(id).or_default() |= on;
             }
-            Kind::Function => {
+            Kind::Function | Kind::Procedure => {
                 if from_cat.functions[&id].lang == "sql" {
                     drop_set.insert(id, true);
                 }
@@ -132,13 +150,24 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
             _ => {}
         }
     }
-    let ran = renamed.len();
+    let enum_deps: BTreeSet<String> = from_cat.graph.dependents(&kinds.replaced).into_iter().collect();
+    for id in &enum_deps {
+        if matches!(from_cat.graph.nodes[id].kind, Kind::View | Kind::Matview | Kind::Trigger | Kind::Index | Kind::Function | Kind::Procedure | Kind::Constraint | Kind::FK) {
+            drop_set.insert(id.clone(), true);
+        }
+    }
     let mut p = Plan { steps: vec![Step { statements: renamed, ..Default::default() }], ..Default::default() };
     for id in order.iter().rev() {
         if !drop_set.get(id).copied().unwrap_or(false) {
             continue;
         }
-        let stmt = from_cat.drop_sql(id);
+        let mut stmt = from_cat.drop_sql(id);
+        if stmt.is_empty() {
+            stmt = from_cat.drop_constraint_sql(id);
+        }
+        if stmt.is_empty() {
+            continue;
+        }
         if let Err(e) = db::raw_sql(&stmt).execute(&from.db).await {
             return Err(fail(format!("drop dependent {id}: {e}")));
         }
@@ -146,6 +175,24 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
         p.dropped.push(id.clone());
     }
     p.dropped.sort();
+    for q in kinds.labels.iter().flat_map(|s| &s.statements) {
+        db::raw_sql(q).execute(&from.db).await.map_err(|e| fail(format!("{}: {e}", first_line(q))))?;
+    }
+    let mut old_types = Vec::new();
+    if !kinds.replaced.is_empty() {
+        let mut stmts = from_cat.release_columns(&enum_deps);
+        for id in &kinds.replaced {
+            let (replace, drop_old) = replace_enum(&from_cat, &to_cat, id);
+            stmts.extend(replace);
+            old_types.push(drop_old);
+        }
+        for q in stmts {
+            db::raw_sql(&q).execute(&from.db).await.map_err(|e| fail(format!("{}: {e}", first_line(&q))))?;
+            p.steps[0].statements.push(q);
+        }
+    }
+    let ran = p.steps[0].statements.len() - p.dropped.len();
+    p.steps[0].statements.extend(kinds.creates.iter().cloned());
 
     let mut schemas = BTreeSet::from([DEFAULT_SCHEMA.to_string()]);
     for c in [&from_cat, &to_cat] {
@@ -169,7 +216,15 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
         if EXT_UPDATE_RE.is_match(ddl) {
             continue; // extension versions follow the server, not the schema
         }
-        let ddl = EXT_VERSION_RE.replace_all(ddl, "${1}").into_owned();
+        if TYPE_RE.is_match(ddl) {
+            continue;
+        }
+        let mut ddl = EXT_VERSION_RE.replace_all(ddl, "${1}").into_owned();
+        if ddl.starts_with("CREATE MATERIALIZED VIEW ") {
+            if let Some(populated) = ddl.strip_suffix("\nWITH NO DATA") {
+                ddl = populated.to_string();
+            }
+        }
         let mut hz = Vec::new();
         let m = CREATE_INDEX_RE.captures(&ddl);
         let group = |i: usize| m.as_ref().and_then(|m| m.get(i)).map_or("", |g| g.as_str());
@@ -177,6 +232,9 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
         for h in &s.hazards {
             if goes_online && h.typ == "ACQUIRES_SHARE_LOCK" {
                 continue; // built CONCURRENTLY instead
+            }
+            if h.typ == "HAS_UNTRACKABLE_DEPENDENCIES" && ddl.starts_with("CREATE SEQUENCE") {
+                continue;
             }
             hz.push(h.typ.clone());
             add_hazard(&mut p.hazards, Hazard { typ: h.typ.clone(), message: h.message.clone() });
@@ -188,17 +246,27 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
                 if !group(2).is_empty() {
                     conc = ddl.clone();
                 }
-                p.steps.push(Step { online: true, node: id, statements: vec![conc], hazards: hz });
+                p.steps.push(Step { online: true, node: id, statements: vec![conc], hazards: hz, ..Default::default() });
                 continue;
             }
         }
         p.steps[0].statements.push(ddl);
         p.steps[0].hazards.extend(hz);
     }
+    p.steps[0].statements.extend(kinds.drops.iter().cloned().chain(old_types));
+    let replaced = kinds.replaced.iter().map(|id| ("ENUM_REPLACED", format!(
+        "{id} loses or reorders labels, so the type is replaced; rows that still hold a removed label make the apply fail and roll back")));
+    let rebuilt = p.dropped.iter().filter(|id| to_cat.matviews.contains_key(*id)).map(|id| ("IMPACTS_DATABASE_PERFORMANCE",
+        format!("{id} is dropped and created again, and its query runs during the apply")));
+    for (typ, message) in replaced.chain(rebuilt) {
+        p.steps[0].hazards.push(typ.into());
+        add_hazard(&mut p.hazards, Hazard { typ: typ.into(), message });
+    }
     let n = p.steps.len();
     for i in 1..n {
         if from_cat.graph.nodes.contains_key(&p.steps[i].node) {
-            let h = Hazard { typ: "INDEX_GAP".into(), message: format!("queries using {} run without it between step 1 and step {n}", p.steps[i].node) };
+            let (a, b) = (kinds.labels.len() + 1, kinds.labels.len() + n);
+            let h = Hazard { typ: "INDEX_GAP".into(), message: format!("queries using {} run without it between step {a} and step {b}", p.steps[i].node) };
             add_hazard(&mut p.hazards, h);
         }
     }
@@ -223,16 +291,16 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
         if a.acl == t.acl {
             continue;
         }
-        let sig = id.strip_prefix("function:").unwrap_or(&id);
-        fix.push(format!("REVOKE ALL ON FUNCTION {sig} FROM PUBLIC"));
+        let (sig, what) = (t.signature(), t.kind().as_str().to_uppercase());
+        fix.push(format!("REVOKE ALL ON {what} {sig} FROM PUBLIC"));
         for e in a.grants() {
             let who = e.split_once('=').map_or(e.as_str(), |(w, _)| w);
             if who != "PUBLIC" {
-                fix.push(format!("REVOKE ALL ON FUNCTION {sig} FROM {who}"));
+                fix.push(format!("REVOKE ALL ON {what} {sig} FROM {who}"));
             }
         }
         if t.acl.is_empty() {
-            fix.push(format!("GRANT EXECUTE ON FUNCTION {sig} TO PUBLIC"));
+            fix.push(format!("GRANT EXECUTE ON {what} {sig} TO PUBLIC"));
         } else {
             fix.extend(t.grant_sql().into_iter().skip(1));
         }
@@ -270,7 +338,117 @@ pub async fn make_plan(from: &TempDB, to: &TempDB, declared: Declared<'_>, onlin
     if !errs.is_empty() {
         return Err(errs);
     }
+    if !kinds.labels.is_empty() {
+        if !p.steps[0].online && p.steps[0].statements.is_empty() {
+            p.steps.remove(0);
+        }
+        p.steps.splice(0..0, kinds.labels);
+        p.cost = cost(&p);
+    }
     Ok(p)
+}
+
+#[derive(Default)]
+struct KindPlan {
+    replaced: Vec<String>,
+    labels: Vec<Step>,
+    creates: Vec<String>,
+    drops: Vec<String>,
+}
+
+fn diff_kinds(from: &Catalog, to: &Catalog) -> Result<KindPlan, Errors> {
+    let mut k = KindPlan::default();
+    let mut errs = Errors::new();
+    for (id, e) in &to.enums {
+        match from.enums.get(id) {
+            None => k.creates.push(e.create_sql()),
+            Some(old) if old.labels == e.labels => {}
+            Some(old) if keeps_labels(&old.labels, &e.labels) => k.labels.push(Step {
+                online: true, before: true, node: id.clone(), statements: add_values(old, e), ..Default::default()
+            }),
+            Some(_) => {
+                k.replaced.push(id.clone());
+                for u in from.graph.dependents(std::slice::from_ref(id)).iter().filter(|u| from.domains.contains_key(*u)) {
+                    errs.push(Error { code: CODE_ENUM_IN_DOMAIN.into(), node: id.clone(),
+                        msg: format!("labels are removed or reordered, which replaces the type, and {u} is built on it"),
+                        fix: format!("keep every label in its order (new ones can be added), or remove {u} first"), ..Default::default() });
+                }
+            }
+        }
+    }
+    for (id, d) in &to.domains {
+        match from.domains.get(id) {
+            None => k.creates.push(d.create_sql()),
+            Some(old) if old.typ != d.typ || old.collation != d.collation => errs.push(Error { code: CODE_DOMAIN_TYPE.into(), node: id.clone(),
+                msg: format!("the base type changes from {} to {}; Postgres cannot alter it", old.typ, d.typ),
+                fix: "create a domain with a new name and move the columns to it".into(), ..Default::default() }),
+            Some(old) => k.creates.extend(alter_domain(old, d)),
+        }
+    }
+    k.drops.extend(from.domains.keys().filter(|id| !to.domains.contains_key(*id)).map(|id| from.drop_sql(id)));
+    k.drops.extend(from.enums.keys().filter(|id| !to.enums.contains_key(*id)).map(|id| from.drop_sql(id)));
+    if errs.is_empty() { Ok(k) } else { Err(errs) }
+}
+
+fn keeps_labels(old: &[String], new: &[String]) -> bool {
+    let mut rest = new.iter();
+    old.iter().all(|l| rest.any(|n| n == l))
+}
+
+fn add_values(old: &Enum, new: &Enum) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, l) in new.labels.iter().enumerate() {
+        if old.labels.contains(l) {
+            continue;
+        }
+        let mut q = format!("ALTER TYPE {} ADD VALUE {}", qname(&new.schema, &new.name), planner::escape_literal(l));
+        if i > 0 {
+            q += &format!(" AFTER {}", planner::escape_literal(&new.labels[i - 1]));
+        } else if let Some(first) = old.labels.first() {
+            q += &format!(" BEFORE {}", planner::escape_literal(first));
+        }
+        out.push(q);
+    }
+    out
+}
+
+fn alter_domain(old: &Domain, new: &Domain) -> Vec<String> {
+    let alter = format!("ALTER DOMAIN {}", qname(&new.schema, &new.name));
+    let mut out = Vec::new();
+    for [name, _] in old.constraints.iter().filter(|k| !new.constraints.contains(k)) {
+        out.push(format!("{alter} DROP CONSTRAINT {}", quote_ident(name)));
+    }
+    if old.default != new.default {
+        out.push(if new.default.is_empty() { format!("{alter} DROP DEFAULT") } else { format!("{alter} SET DEFAULT {}", new.default) });
+    }
+    if old.not_null != new.not_null {
+        out.push(format!("{alter} {} NOT NULL", if new.not_null { "SET" } else { "DROP" }));
+    }
+    for [name, def] in new.constraints.iter().filter(|k| !old.constraints.contains(k)) {
+        out.push(format!("{alter} ADD CONSTRAINT {} {def}", quote_ident(name)));
+    }
+    out
+}
+
+fn replace_enum(from: &Catalog, to: &Catalog, id: &str) -> (Vec<String>, String) {
+    let e = &to.enums[id];
+    let name = qname(&e.schema, &e.name);
+    let old = format!("{}{RENAMED_ENUM_SUFFIX}", &e.name[..e.name.floor_char_boundary(MAX_IDENT - RENAMED_ENUM_SUFFIX.len())]);
+    let mut out = vec![format!("ALTER TYPE {name} RENAME TO {}", quote_ident(&old)), e.create_sql()];
+    for (tid, t) in &from.tables {
+        let mut columns: Vec<_> = t.columns.iter().collect();
+        columns.sort_by(|a, b| a.name.cmp(&b.name));
+        for col in columns {
+            let array = if col.typ == name { "" } else if col.typ == format!("{name}[]") { "[]" } else { continue };
+            if to.tables.get(tid).is_none_or(|t| t.columns.iter().all(|c| c.name != col.name || c.typ != col.typ)) {
+                continue;
+            }
+            let column = quote_ident(&col.name);
+            out.push(format!("ALTER TABLE {} ALTER COLUMN {column} TYPE {name}{array} USING {column}::text{array}::{name}{array}",
+                qname(&t.schema, &t.name)));
+        }
+    }
+    (out, format!("DROP TYPE {}", qname(&e.schema, &old)))
 }
 
 struct Moved<'a> {
@@ -429,13 +607,18 @@ fn index_id(name: &str, table: &str) -> String {
 
 fn cost(p: &Plan) -> String {
     let mut parts = Vec::new();
-    let online = p.steps.iter().filter(|s| s.online).count();
+    let online = p.steps.iter().filter(|s| s.online && !s.before).count();
+    let before = p.steps.iter().filter(|s| s.before).count();
     if p.empty() {
         return "nothing to do".into();
-    } else if online == 0 {
-        parts.push("catalog-only · 1 transaction".to_string());
-    } else {
+    }
+    if before > 0 {
+        parts.push(format!("{before} enum step(s) before the transaction"));
+    }
+    if online > 0 {
         parts.push(format!("1 transaction + {online} online step(s)"));
+    } else if before < p.steps.len() {
+        parts.push("catalog-only · 1 transaction".to_string());
     }
     if p.hazards.iter().any(|h| h.typ == "IMPACTS_DATABASE_PERFORMANCE" && h.message.to_lowercase().contains("rewrite")) {
         parts.push("may rewrite a table".into());
@@ -488,20 +671,56 @@ impl Plan {
 }
 
 impl Catalog {
-    /// Drops one dependent (views, triggers, SQL functions).
+    fn drop_constraint_sql(&self, id: &str) -> String {
+        let Some((t, name)) = self.parent_of(id) else { return String::new() };
+        if !t.constraints.iter().any(|k| k.id == id && ["c", "x", "f"].contains(&k.typ.as_str())) {
+            return String::new();
+        }
+        format!("ALTER TABLE {} DROP CONSTRAINT {}", qname(&t.schema, &t.name), quote_ident(&name))
+    }
+
+    fn release_columns(&self, deps: &BTreeSet<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        for id in deps.iter().filter(|id| id.starts_with("column:")) {
+            let Some((t, name)) = self.parent_of(id) else { continue };
+            let Some(col) = t.columns.iter().find(|c| c.name == name) else { continue };
+            let table = qname(&t.schema, &t.name);
+            for k in col.inline.iter().filter(|k| k.typ == "c" || k.typ == "x") {
+                out.push(format!("ALTER TABLE {table} DROP CONSTRAINT {}", quote_ident(&k.name)));
+            }
+            if !col.default.is_empty() && col.generated.is_empty() && col.identity.is_empty() && col.seq.is_empty() {
+                out.push(format!("ALTER TABLE {table} ALTER COLUMN {} DROP DEFAULT", quote_ident(&name)));
+            }
+        }
+        out
+    }
+
+    /// Drops one node; empty for tables and their parts.
     pub fn drop_sql(&self, id: &str) -> String {
         if let Some(v) = self.views.get(id) {
             return format!("DROP VIEW {}", qname(&v.schema, &v.name));
+        }
+        if let Some(v) = self.matviews.get(id) {
+            return format!("DROP MATERIALIZED VIEW {}", qname(&v.schema, &v.name));
+        }
+        if let Some(e) = self.enums.get(id) {
+            return format!("DROP TYPE {}", qname(&e.schema, &e.name));
+        }
+        if let Some(d) = self.domains.get(id) {
+            return format!("DROP DOMAIN {}", qname(&d.schema, &d.name));
+        }
+        if let Some(s) = self.sequences.get(id) {
+            return format!("DROP SEQUENCE {}", qname(&s.schema, &s.name));
         }
         if let Some(tg) = self.triggers.get(id) {
             let t = &self.tables[&tg.table];
             return format!("DROP TRIGGER {} ON {}", quote_ident(&id[id.rfind('.').map_or(0, |i| i + 1)..]), qname(&t.schema, &t.name));
         }
-        if self.functions.contains_key(id) {
-            let rest = id.strip_prefix("function:").unwrap_or(id);
+        if let Some(f) = self.functions.get(id) {
+            let rest = f.signature();
             let (name, args) = rest.split_at(rest.find('(').unwrap_or(rest.len()));
             let (schema, name) = name.split_once('.').unwrap_or((DEFAULT_SCHEMA, name));
-            return format!("DROP FUNCTION {}.{}{args}", quote_ident(schema), quote_ident(name));
+            return format!("DROP {} {}.{}{args}", f.kind().as_str().to_uppercase(), quote_ident(schema), quote_ident(name));
         }
         if let Some(s) = self.schemas.get(id) {
             return format!("DROP SCHEMA {}", quote_ident(&s.name));

@@ -11,6 +11,7 @@ mod prune;
 mod render;
 mod scratch;
 mod target;
+mod unsupported;
 
 pub use analyze::*;
 pub use build::*;
@@ -21,6 +22,7 @@ pub use prune::*;
 pub use render::*;
 pub use scratch::*;
 pub use target::*;
+pub use unsupported::*;
 
 /// Adapter result: errors are boxed, messages are what the user sees.
 pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

@@ -10,6 +10,7 @@ pub async fn prune(db: &PgPool, declared: Declared<'_>, keep: &(dyn Fn(&str) -> 
     let cat = read_catalog(db, declared).await?;
     let order = cat.graph.order()?;
     let mut dropped = BTreeSet::new();
+    let mut pending = Vec::new();
     for id in order.iter().rev() {
         if keep(id) {
             continue;
@@ -29,8 +30,22 @@ pub async fn prune(db: &PgPool, declared: Declared<'_>, keep: &(dyn Fn(&str) -> 
             let what = if id.starts_with("column:") { "COLUMN" } else { "CONSTRAINT" };
             stmt = format!("ALTER TABLE {} DROP {what} {}", qname(&t.schema, &t.name), quote_ident(&sub));
         }
-        db::raw_sql(&stmt).execute(db).await.map_err(|e| format!("prune {id}: {e}"))?;
+        pending.push((id, stmt));
         dropped.insert(id.clone());
+    }
+    while !pending.is_empty() {
+        let mut next = Vec::new();
+        let mut last = String::new();
+        for (id, stmt) in &pending {
+            if let Err(e) = db::raw_sql(stmt).execute(db).await {
+                last = format!("prune {id}: {e}");
+                next.push((*id, stmt.clone()));
+            }
+        }
+        if next.len() == pending.len() {
+            return Err(last.into());
+        }
+        pending = next;
     }
     Ok(())
 }

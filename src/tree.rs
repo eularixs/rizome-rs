@@ -208,7 +208,7 @@ fn describe(k: Kind, a: &TreeNode, b: &TreeNode) -> String {
             parts.push("identity/generated/collation changed".into());
         }
     }
-    if k == Kind::Function {
+    if k == Kind::Function || k == Kind::Procedure {
         if x.get("def") == y.get("def") {
             return "privileges changed".into();
         }
@@ -217,7 +217,7 @@ fn describe(k: Kind, a: &TreeNode, b: &TreeNode) -> String {
         }
         return "signature changed".into();
     }
-    if k == Kind::View && go_v(x.get("columns")) != go_v(y.get("columns")) {
+    if (k == Kind::View || k == Kind::Matview) && go_v(x.get("columns")) != go_v(y.get("columns")) {
         return "columns changed".into();
     }
     if parts.is_empty() {

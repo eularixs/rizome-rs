@@ -70,6 +70,39 @@ async fn acme_hashes_match_go() {
     }
 }
 
+#[tokio::test]
+#[ignore]
+async fn objects_hashes_match_go() {
+    let src = postgres::parse_dir(&DirFs::new(root().join("testdata/objects")), "schema").unwrap();
+    for major in majors() {
+        let s = scratch(major).await;
+        let a = analyze(&s, &src).await;
+        let want = std::fs::read_to_string(root().join(format!("testdata/golden/objects-graph-pg{major}.txt"))).unwrap();
+        assert_eq!(describe(&a), want, "pg{major}");
+        let ann = |id: &str| src.nodes.get(id).cloned();
+        let rendered = postgres::script(&a.catalog.render(&a.order, None, Some(&ann)));
+        let (stmts, errs) = postgres::parse_file("a.sql", &rendered);
+        assert!(errs.is_empty(), "pg{major}: {}\n{rendered}", rizome::model::errors_string(&errs));
+        let mut back = rizome::model::Schema::default();
+        for st in stmts {
+            back.add(st).unwrap();
+        }
+        let b = analyze(&s, &back).await;
+        for (id, h) in &a.hashes {
+            assert_eq!(b.hashes.get(id).map(|h| &h.full), Some(&h.full), "pg{major}: {id} after a round trip\n{rendered}");
+        }
+        assert_eq!(a.hashes.len(), b.hashes.len(), "pg{major}");
+
+        let script = postgres::script(&a.catalog.render_script(&a.order, None, None));
+        let db = s.create().await.unwrap();
+        rizome::db::raw_sql(&format!("SET check_function_bodies = off;\n{script}")).execute(&db.db).await.unwrap_or_else(|e| panic!("pg{major}: {e}\n{script}"));
+        let declared = |id: &str| src.nodes.contains_key(id);
+        let cat = postgres::read_catalog(&db.db, Some(&declared)).await.unwrap();
+        assert_eq!(postgres::live_hashes(&cat), postgres::live_hashes(&a.catalog), "pg{major}\n{script}");
+        db.drop_db().await;
+    }
+}
+
 /// Rendering the analysed catalog equals the Go golden render.
 #[tokio::test]
 #[ignore]

@@ -20,9 +20,14 @@ pub enum Kind {
     View,
     Function,
     Trigger,
+    Enum,
+    Domain,
+    Sequence,
+    Matview,
+    Procedure,
 }
 
-pub const KINDS: [Kind; 10] = [
+pub const KINDS: [Kind; 15] = [
     Kind::Schema,
     Kind::Extension,
     Kind::Table,
@@ -33,6 +38,11 @@ pub const KINDS: [Kind; 10] = [
     Kind::View,
     Kind::Function,
     Kind::Trigger,
+    Kind::Enum,
+    Kind::Domain,
+    Kind::Sequence,
+    Kind::Matview,
+    Kind::Procedure,
 ];
 
 impl Kind {
@@ -48,6 +58,11 @@ impl Kind {
             Kind::View => "view",
             Kind::Function => "function",
             Kind::Trigger => "trigger",
+            Kind::Enum => "enum",
+            Kind::Domain => "domain",
+            Kind::Sequence => "sequence",
+            Kind::Matview => "matview",
+            Kind::Procedure => "procedure",
         }
     }
 

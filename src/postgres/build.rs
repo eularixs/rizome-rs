@@ -6,12 +6,15 @@ use std::collections::BTreeSet;
 
 fn kind_order(k: Kind) -> i32 {
     match k {
-        Kind::Schema => -1,
-        Kind::Extension => 0,
+        Kind::Schema => -4,
+        Kind::Extension => -3,
+        Kind::Enum => -2,
+        Kind::Domain => -1,
+        Kind::Sequence => 0,
         Kind::Function => 1,
         Kind::Table => 2,
-        Kind::View => 3,
-        Kind::Index => 4,
+        Kind::View | Kind::Matview => 3,
+        Kind::Index | Kind::Procedure => 4,
         Kind::Trigger => 5,
         _ => 0,
     }

@@ -52,12 +52,39 @@ pub fn parse_dir(fsys: &dyn Fsys, dir: &str) -> Result<Schema, ParseError> {
             }
         }
     }
+    adopt_matview_indexes(&mut s);
+    resolve_routine_grants(&mut s);
     errs.extend(check_grants(&s));
     errs.extend(check_renames(&s));
     if !errs.is_empty() {
         return Err(ParseError::Schema(Box::new(s), errs));
     }
     Ok(s)
+}
+
+fn adopt_matview_indexes(s: &mut Schema) {
+    let moved: Vec<(String, String)> = s.nodes.iter()
+        .filter(|(_, n)| n.kind == Kind::Index && !s.nodes.contains_key(&n.parent))
+        .filter_map(|(id, n)| {
+            let mv = format!("matview:{}", n.parent.strip_prefix("table:")?);
+            s.nodes.contains_key(&mv).then(|| (id.clone(), mv))
+        })
+        .collect();
+    for (id, mv) in moved {
+        s.nodes.get_mut(&id).unwrap().parent = mv;
+    }
+}
+
+fn resolve_routine_grants(s: &mut Schema) {
+    let Schema { nodes, grants, .. } = s;
+    for g in grants {
+        for id in &mut g.grant.as_mut().unwrap().targets {
+            let procedure = id.replacen("function:", "procedure:", 1);
+            if !nodes.contains_key(id) && nodes.contains_key(&procedure) {
+                *id = procedure;
+            }
+        }
+    }
 }
 
 /// Reports GRANT/REVOKE statements on functions the schema does not declare.
@@ -297,7 +324,22 @@ impl Parser<'_> {
             self.view(&mut c)
         } else if pk.is("function") {
             c.next();
-            self.function(&mut c)
+            self.routine(&mut c, Kind::Function)
+        } else if pk.is("procedure") {
+            c.next();
+            self.routine(&mut c, Kind::Procedure)
+        } else if pk.is("type") {
+            c.next();
+            self.enum_type(&mut c)
+        } else if pk.is("domain") {
+            c.next();
+            self.named(&mut c, Kind::Domain, "domain")
+        } else if pk.is("sequence") {
+            c.next();
+            self.sequence(&mut c)
+        } else if pk.is("materialized") {
+            c.next();
+            self.matview(&mut c)
         } else if pk.is("trigger") || pk.is("constraint") {
             self.trigger(&mut c)
         } else if pk.is("extension") {
@@ -632,13 +674,65 @@ impl Parser<'_> {
         Some(Node::new(model::id(Kind::Extension, &schema, &name, ""), Kind::Extension, &schema, &name))
     }
 
-    /// CREATE [OR REPLACE] FUNCTION name(args) ...; the ID carries the
-    /// identity argument types in regprocedure spelling.
-    fn function(&mut self, c: &mut Cursor) -> Option<Node> {
+    fn named(&mut self, c: &mut Cursor, kind: Kind, what: &str) -> Option<Node> {
+        c.accept(&["if", "not", "exists"]);
+        let Some((s, n)) = c.qualified() else {
+            let t = c.peek();
+            self.expected(&t, &format!("{what} name"));
+            return None;
+        };
+        Some(Node::new(model::id(kind, &s, &n, ""), kind, &s, &n))
+    }
+
+    fn enum_type(&mut self, c: &mut Cursor) -> Option<Node> {
+        let n = self.named(c, Kind::Enum, "type")?;
+        if !c.accept(&["as", "enum"]) {
+            let t = c.peek();
+            self.fail(&t, model::CODE_UNSUPPORTED_STMT, &n.id, "only CREATE TYPE ... AS ENUM is supported in this release",
+                "remove it, or keep it outside schema/");
+            return None;
+        }
+        Some(n)
+    }
+
+    fn sequence(&mut self, c: &mut Cursor) -> Option<Node> {
+        let n = self.named(c, Kind::Sequence, "sequence")?;
+        while c.i < c.toks.len() {
+            let t = c.next();
+            if t.is("owned") && c.accept(&["by"]) && !c.peek().is("none") {
+                self.fail(&t, model::CODE_UNSUPPORTED_STMT, &n.id, "CREATE SEQUENCE ... OWNED BY is not supported",
+                    "declare the column as serial or bigserial instead; it creates and owns its sequence");
+                return None;
+            }
+        }
+        Some(n)
+    }
+
+    fn matview(&mut self, c: &mut Cursor) -> Option<Node> {
+        if !c.accept(&["view"]) {
+            let t = c.peek();
+            self.expected(&t, "VIEW");
+            return None;
+        }
+        let n = self.named(c, Kind::Matview, "materialized view")?;
+        if let [.., with, no, data] = c.toks {
+            if with.is("with") && no.is("no") && data.is("data") {
+                let t = with.clone();
+                self.fail(&t, model::CODE_UNSUPPORTED_STMT, &n.id, "WITH NO DATA leaves the materialized view unreadable",
+                    "remove WITH NO DATA");
+                return None;
+            }
+        }
+        Some(n)
+    }
+
+    /// CREATE [OR REPLACE] FUNCTION or PROCEDURE name(args) ...; the ID carries
+    /// the identity argument types in regprocedure spelling.
+    fn routine(&mut self, c: &mut Cursor, kind: Kind) -> Option<Node> {
         let id = self.func_sig(c)?;
         let s = id.strip_prefix("function:").unwrap();
         let (schema, rest) = s.split_once('.').unwrap_or(("", s));
-        Some(Node::new(id.clone(), Kind::Function, schema, rest))
+        Some(Node::new(model::id(kind, schema, rest, ""), kind, schema, rest))
     }
 
     /// Reads name(args) and returns the function node ID.
@@ -687,7 +781,8 @@ impl Parser<'_> {
                 "manage role membership outside rizome");
             return None;
         }
-        if !c.accept(&["function"]) && !c.accept(&["routine"]) {
+        let procedure = c.accept(&["procedure"]);
+        if !procedure && !c.accept(&["function"]) && !c.accept(&["routine"]) {
             let t = c.peek();
             let what = t.val.to_uppercase();
             self.fail(&t, model::CODE_UNSUPPORTED_STMT, "",
@@ -697,7 +792,10 @@ impl Parser<'_> {
         }
         let mut g = model::Grant { revoke, ..Default::default() };
         loop {
-            let id = self.func_sig(c)?;
+            let mut id = self.func_sig(c)?;
+            if procedure {
+                id = id.replacen("function:", "procedure:", 1);
+            }
             g.targets.push(id);
             if !c.punct(",") {
                 break;
@@ -1012,6 +1110,16 @@ mod tests {
         let (_, errs) = ids("ALTER TABLE x ADD COLUMN y int; INSERT INTO x VALUES (1);");
         let codes: Vec<_> = errs.iter().map(|e| e.code.as_str()).collect();
         assert_eq!(codes, vec!["FORBIDDEN_STATEMENT", "FORBIDDEN_STATEMENT"]);
+    }
+
+    #[test]
+    fn unsupported_object_statements() {
+        for src in ["CREATE SEQUENCE s OWNED BY t.a;", "CREATE TEMP SEQUENCE s;", "CREATE TYPE t AS (a int);",
+            "CREATE TYPE t AS RANGE (subtype = int);", "CREATE TYPE t;", "CREATE MATERIALIZED VIEW m AS SELECT 1 AS a WITH NO DATA;"] {
+            let (_, errs) = ids(src);
+            let codes: Vec<_> = errs.iter().map(|e| e.code.as_str()).collect();
+            assert_eq!(codes, vec!["UNSUPPORTED_STATEMENT"], "{src}");
+        }
     }
 
     #[test]
