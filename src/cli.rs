@@ -142,6 +142,7 @@ enum FlagKind {
     Bool,
     Str,
     Int,
+    Duration,
     Array,
 }
 
@@ -215,6 +216,36 @@ fn ref_flags(upstream: bool) -> Vec<Flag> {
     v
 }
 
+fn parse_duration(s: &str) -> Option<std::time::Duration> {
+    let (negative, mut rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if rest == "0" {
+        return Some(Default::default());
+    }
+    let mut nanos = 0f64;
+    loop {
+        let number = &rest[..rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len())];
+        rest = &rest[number.len()..];
+        let unit = &rest[..rest.find(|c: char| c.is_ascii_digit() || c == '.').unwrap_or(rest.len())];
+        rest = &rest[unit.len()..];
+        let scale = match unit {
+            "ns" => 1.0,
+            "us" | "\u{b5}s" | "\u{3bc}s" => 1e3,
+            "ms" => 1e6,
+            "s" => 1e9,
+            "m" => 6e10,
+            "h" => 3.6e12,
+            _ => return None,
+        };
+        nanos += number.parse::<f64>().ok()? * scale;
+        if rest.is_empty() {
+            return Some(std::time::Duration::from_nanos(if negative { 0 } else { nanos as u64 }));
+        }
+    }
+}
+
 fn plan_flags(apply: bool) -> Vec<Flag> {
     let pubkey = std::env::var("RIZOME_SIGNING_PUBKEY").unwrap_or_default();
     let mut v = vec![
@@ -225,8 +256,14 @@ fn plan_flags(apply: bool) -> Vec<Flag> {
         flag("pubkey", FlagKind::Str, &pubkey, "public key that signed the bundle"),
         bool_flag("insecure-skip-signature", "do not verify the bundle signature"),
         str_flag("allow-hazards", "approve hazards: comma-separated types, or all"),
+        bool_flag("skip-backfill", "expand: do not copy old rows into the new column"),
     ];
     if apply {
+        v.push(flag("batch-size", FlagKind::Int, "5000", "expand: rows per backfill transaction"));
+        v.push(flag("batch-delay", FlagKind::Duration, "100ms", "expand: pause between backfill batches"));
+        v.push(str_flag("phase", "expand (default: expand and swap) or contract (drop the old column of swapped changes)"));
+        v.push(bool_flag("abort", "remove a change that has not swapped yet"));
+        v.push(bool_flag("force", "contract even if rows have an old value and no new one (needs --allow-hazards DELETES_DATA)"));
         v.push(str_flag("plan", "reviewed plan JSON (from rizome plan --out); apply refuses if the live plan differs"));
         v.push(bool_flag("approve", "approve an apply to a target with require_approval"));
     } else {
@@ -468,6 +505,8 @@ fn parse(root: &Cmd, args: &[String]) -> Parse {
             FlagKind::Int => v.parse::<i64>().map(|n| n.to_string())
                 .map_err(|_| format!("invalid argument {v:?} for {shown:?} flag: strconv.ParseInt: parsing {v:?}: invalid syntax"))?,
             FlagKind::Str => v.to_string(),
+            FlagKind::Duration => parse_duration(v).map(|_| v.to_string())
+                .ok_or_else(|| format!("invalid argument {v:?} for {shown:?} flag: time: invalid duration {v:?}"))?,
             FlagKind::Array if p.set.iter().any(|s| s == f.name) => format!("{}\0{v}", p.str(f.name)),
             FlagKind::Array => v.to_string(),
         };
@@ -593,6 +632,7 @@ fn flag_usages(flags: &[&Flag]) -> String {
         match f.kind {
             FlagKind::Str => line += " string",
             FlagKind::Int => line += " int",
+            FlagKind::Duration => line += " duration",
             FlagKind::Array => line += " stringArray",
             FlagKind::Bool => {}
         }
@@ -601,7 +641,7 @@ fn flag_usages(flags: &[&Flag]) -> String {
         let zero = match f.kind {
             FlagKind::Bool => f.default == "false",
             FlagKind::Int => f.default == "0",
-            FlagKind::Str | FlagKind::Array => f.default.is_empty(),
+            FlagKind::Duration | FlagKind::Str | FlagKind::Array => f.default.is_empty(),
         };
         if !zero {
             usage += &if f.kind == FlagKind::Str { format!(" (default {:?})", f.default) } else { format!(" (default {})", f.default) };
@@ -936,6 +976,12 @@ fn plan_options(a: &Parsed) -> app::PlanOptions {
         reviewed: a.str("plan"),
         force: false,
         approve: a.bool("approve"),
+        skip_backfill: a.bool("skip-backfill"),
+        batch_size: a.str("batch-size").parse().unwrap_or_default(),
+        batch_delay: parse_duration(&a.str("batch-delay")).unwrap_or(std::time::Duration::from_millis(100)),
+        phase: a.str("phase"),
+        abort: a.bool("abort"),
+        force_contract: a.bool("force"),
         ..Default::default()
     }
 }
@@ -978,7 +1024,9 @@ fn print_plan(w: &mut String, r: &app::PlanResult) {
     let db = if r.database.is_empty() { String::new() } else { format!(", database {}", r.database) };
     let _ = writeln!(w, "target    {} (Postgres {}{db})", r.target, r.major);
     let _ = writeln!(w, "current   {} snapshot {}", or_none(&r.current.version), or_none(&r.current.snapshot));
-    let _ = writeln!(w, "desired   {} snapshot {}", r.desired.name, r.desired.snapshot);
+    if let Some(d) = &r.desired {
+        let _ = writeln!(w, "desired   {} snapshot {}", d.name, d.snapshot);
+    }
     if r.drift.is_empty() {
         *w += "drift     none\n";
     } else {
@@ -1061,9 +1109,18 @@ async fn apply(mut g: G, a: &Parsed, name: &str) -> i32 {
     let db = opts.db.clone();
     let r = try_app!(o, p.apply(opts, &command).await);
     o.done(Some(&r), &r.plan.errors, false, |w| {
+        let Some(desired) = &r.plan.desired else {
+            for e in &r.plan.expand {
+                let _ = writeln!(w, "{} {}: {} -> {}", e.phase, e.column, e.from, e.to);
+            }
+            if r.plan.expand.is_empty() {
+                *w += "nothing to do\n";
+            }
+            return;
+        };
         print_plan(w, &r.plan);
         if r.applied {
-            let _ = writeln!(w, "\napplied; {db} now records snapshot {}", r.plan.desired.snapshot);
+            let _ = writeln!(w, "\napplied; {db} now records snapshot {}", desired.snapshot);
         } else {
             *w += "\nnothing was changed\n";
         }

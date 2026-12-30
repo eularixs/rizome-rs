@@ -20,6 +20,7 @@ pub struct ExpandRun<'a> {
     pub record: &'a Record,
     pub declared: Declared<'a>,
     pub last: bool,
+    pub force: bool,
     pub batch_size: usize,
     pub batch_delay: Duration,
     pub hook: Option<Hook>,
@@ -572,7 +573,108 @@ async fn exec_lock(conn: &mut PgConnection, spec: &ExpandSpec) -> Res<()> {
     Ok(())
 }
 
+async fn retried(s: &mut Session, run: &ExpandRun<'_>, q: &str) -> Res<()> {
+    let (mut tries, mut wait) = (0, Duration::from_secs(1));
+    loop {
+        let out = exec(&mut s.conn, q).await;
+        if let Some(r) = retry_step(out, &mut tries, &mut wait, run).await {
+            return r;
+        }
+    }
+}
+
+async fn close(conn: &mut PgConnection, run: &ExpandRun<'_>, result: &str, statements: &[String]) -> Res<()> {
+    let q = format!("DELETE FROM {STATE_SCHEMA}.expand WHERE table_id = $1");
+    db::query(&q).bind(&run.spec.table).execute(&mut *conn).await.map_err(failed)?;
+    let plan: String = statements.iter().map(|q| format!("{q};\n")).collect();
+    let rec = run.record;
+    let q = format!("INSERT INTO {STATE_SCHEMA}.audit (actor, command, version, from_snapshot, to_snapshot, result, plan)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)");
+    db::query(&q).bind(&rec.actor).bind(&rec.command).bind(Some(rec.version.clone()).filter(|v| !v.is_empty())).bind(&rec.from)
+        .bind(&rec.snapshot).bind(result).bind(plan).execute(conn).await.map_err(failed)?;
+    Ok(())
+}
+
 impl Session {
+    pub async fn contract(&mut self, mut run: ExpandRun<'_>) -> Res<()> {
+        self.prepare_expand_session().await?;
+        let phase = self.expand_row(&mut run).await?;
+        if phase == PHASE_NONE {
+            return Ok(());
+        }
+        let column = run.spec.column.clone();
+        if phase != PHASE_SWAPPED {
+            return Err(run.refused(CODE_EXPAND_IN_PROGRESS, format!("the change of {column} has not swapped yet ({phase})"),
+                "finish it with rizome apply, or rizome apply --abort"));
+        }
+        let (table, old) = (run.spec.table_name(), run.spec.old_name());
+        if !run.force {
+            let q = format!("SELECT count(*) FROM {table} WHERE {} IS NOT NULL AND {} IS NULL", quote_ident(&old), quote_ident(&run.spec.name));
+            let n: i64 = db::query_scalar(&q).fetch_one(&mut *self.conn).await
+                .map_err(|e| keep_code(format!("count rows without a new value in {table}: {}", pg_text(&e)), &e))?;
+            if n > 0 {
+                return Err(run.refused(CODE_EXPAND_UNFILLED, format!("{n} row(s) have an old value in {old} and no new one"),
+                    "fill them, or rizome apply --phase contract --force --allow-hazards DELETES_DATA, which loses the old values"));
+            }
+        }
+        in_tx!(self, run, |tx| {
+            exec_lock(tx, &run.spec).await?;
+            if trigger_xmin(tx, &run.spec, RETIRE_TRIGGER, &run.spec.retire_fn()).await? != run.spec.xmin {
+                Err(run.refused(CODE_EXPAND_STATE_CHANGED,
+                    format!("the retire trigger or its function was changed or disabled, so {old} may be needed"),
+                    &format!("compare {old} with {} before you remove it by hand", run.spec.name)))?;
+            }
+            exec_all(tx, &run.spec.statements.contract).await?;
+            close(tx, &run, "contracted", &run.spec.statements.contract).await?;
+            run.hook("contract-uncommitted")
+        })?;
+        run.hook("contracted");
+        Ok(())
+    }
+
+    pub async fn abort(&mut self, mut run: ExpandRun<'_>) -> Res<()> {
+        self.prepare_expand_session().await?;
+        let phase = self.expand_row(&mut run).await?;
+        if phase == PHASE_NONE {
+            return Ok(());
+        }
+        if phase == PHASE_SWAPPED {
+            let column = &run.spec.column;
+            return Err(run.refused(CODE_EXPAND_IN_PROGRESS,
+                format!("the change of {column} has swapped; rows written since exist only in the new column, so it cannot be undone"),
+                "rizome apply --phase contract, then change the column back with another apply"));
+        }
+        let spec = run.spec.clone();
+        let t = spec.table_name();
+        let table = format!("ALTER TABLE {t} ");
+        let mut all = vec![format!("DROP TRIGGER IF EXISTS {} ON {t}", quote_ident(SYNC_TRIGGER)),
+            format!("DROP FUNCTION IF EXISTS {}()", spec.sync_fn())];
+        all.extend(spec.constraints.iter().map(|k| format!("{table}DROP CONSTRAINT IF EXISTS {}", quote_ident(&k.name))));
+        all.push(format!("{table}DROP CONSTRAINT IF EXISTS {}", quote_ident(&spec.nn_name())));
+        all.push(format!("{table}ALTER COLUMN {} DROP NOT NULL", quote_ident(&spec.new_name())));
+        in_tx!(self, run, |tx| {
+            let q = format!("UPDATE {STATE_SCHEMA}.expand SET phase = $2, updated_at = now() WHERE table_id = $1");
+            db::query(&q).bind(&spec.table).bind(PHASE_ABORTING).execute(&mut *tx).await.map_err(failed)?;
+            exec_all(tx, &all).await?
+        })?;
+        run.hook("aborting");
+        exec(&mut self.conn, "SET lock_timeout = 0").await?;
+        for twin in &spec.twins {
+            let q = format!("DROP INDEX CONCURRENTLY IF EXISTS {}", spec.in_schema(&twin.name));
+            retried(self, &run, &q).await?;
+            all.push(q);
+            run.hook(&format!("abort-index:{}", twin.was));
+        }
+        let drops = vec![format!("{table}DROP COLUMN IF EXISTS {}", quote_ident(&spec.new_name()))];
+        all.extend(drops.clone());
+        in_tx!(self, run, |tx| {
+            exec_all(tx, &drops).await?;
+            close(tx, &run, "aborted", &all).await?
+        })?;
+        run.hook("aborted");
+        Ok(())
+    }
+
     async fn prepare_expand_session(&mut self) -> Res<()> {
         let session = ["SET search_path = public", "SET row_security = off", "SET statement_timeout = 0",
             "SET DateStyle = 'ISO'", "SET TimeZone = 'UTC'"];

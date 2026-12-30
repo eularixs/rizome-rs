@@ -161,6 +161,9 @@ pub struct PlanOptions {
     pub batch_size: usize,
     pub batch_delay: std::time::Duration,
     pub hook: Option<postgres::Hook>,
+    pub phase: String,
+    pub abort: bool,
+    pub force_contract: bool,
 }
 
 /// rizome plan (and the first half of apply).
@@ -172,10 +175,10 @@ pub struct PlanResult {
     #[serde(rename = "server_major")]
     pub major: i32,
     pub current: TargetState,
-    pub desired: Desired,
+    pub desired: Option<Desired>,
     #[serde(serialize_with = "nil_vec")]
     pub drift: Vec<DriftItem>,
-    pub bases: BTreeMap<String, String>, // node -> hash recorded on the target before the change
+    pub bases: Option<BTreeMap<String, String>>, // node -> hash recorded on the target before the change
     #[serde(serialize_with = "nil_vec")]
     pub changes: Vec<Change>,
     #[serde(serialize_with = "nil_vec")]
@@ -200,6 +203,8 @@ pub struct PlanResult {
     pub(super) jobs: Vec<ExpandJob>,
     #[serde(skip)]
     pub(super) options: PlanOptions,
+    #[serde(skip)]
+    pub(super) suggest: Errors,
     #[serde(skip)]
     pub(super) pending_override: Option<Arc<PendingOverride>>,
     #[serde(skip)]
@@ -235,7 +240,10 @@ impl Project {
         let t = postgres::open_target(&url).await.map_err(|e| target_down(e.to_string(), TARGET_FIX))?;
         let r = self.plan_on(&t, &o, d).await;
         t.close().await;
-        r
+        r.map(|mut r| {
+            r.warnings.extend(r.suggest.clone());
+            r
+        })
     }
 
     pub(super) async fn plan_on(&self, t: &Target, o: &PlanOptions, d: Desired) -> Result<PlanResult, Errors> {
@@ -402,14 +410,15 @@ impl Project {
         let database = if o.db == DEV_TARGET { self.dev_database.lock().unwrap().clone() } else { String::new() };
         if !blocked.is_empty() {
             errors.extend(blocked);
-            return Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: d, drift, bases, changes, requirements,
+            return Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: Some(d), drift, bases: Some(bases), changes, requirements,
                 gates, plan: Some(Plan::default()), sql: String::new(), differs_from_reviewed: None, errors, warnings, overrides: vec![], operations,
-                expand: vec![], jobs: vec![], options: o.clone(), pending_override: None, customs });
+                expand: vec![], jobs: vec![], options: o.clone(), suggest: vec![], pending_override: None, customs });
         }
         let operation = operation.cloned();
         let mut overrides = Vec::new();
         let mut pending_override = None;
         let mut jobs = Vec::new();
+        let mut suggest = Errors::new();
         let mut plan;
         if let Some(c) = &operation {
             if self.untrusted {
@@ -471,6 +480,9 @@ impl Project {
                     Some(_) => Some(postgres::read_target(&want.db, Some(&declared), Some(&managed)).await),
                     None => None,
                 };
+                if generated.is_ok() && chosen.is_none() && (jobs.is_empty() || run.removes.is_empty() && run.applies.is_empty()) {
+                    suggest = self.suggest_expand(&d, &changes, t, &live, &want, Some(&declared)).await;
+                }
                 clone.drop_db().await;
                 want.drop_db().await;
                 let generated = generated?;
@@ -535,8 +547,8 @@ impl Project {
                 }
             }
         }
-        Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: d, drift, bases, changes, requirements,
-            gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings, overrides, operations, expand, jobs, options: o.clone(), pending_override, customs })
+        Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: Some(d), drift, bases: Some(bases), changes, requirements,
+            gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings, overrides, operations, expand, jobs, options: o.clone(), suggest, pending_override, customs })
     }
 
     /// Copies the target's managed objects onto a scratch database.
@@ -617,6 +629,19 @@ impl Project {
         if tcfg.as_ref().is_some_and(|t| t.require_approval) && !o.approve {
             return Err(fail(CODE_APPROVAL, format!("target {} requires approval", o.db), format!("review rizome plan --db {}, then rerun with --approve", o.db)));
         }
+        let contract = o.phase == "contract";
+        if !o.phase.is_empty() && o.phase != "expand" && !contract {
+            return Err(fail(CODE_BAD_INPUT, format!("unknown phase {}", o.phase), "use --phase expand or --phase contract"));
+        }
+        if o.abort && !o.phase.is_empty() {
+            return Err(fail(CODE_BAD_INPUT, "--abort and --phase cannot be used together", "drop one of them"));
+        }
+        if o.force_contract && !contract {
+            return Err(fail(CODE_BAD_INPUT, "--force is only for --phase contract", "drop --force"));
+        }
+        if o.abort || contract {
+            return self.close_expand(&url, &o, command).await;
+        }
         if o.desired.profile.is_empty() {
             if let Some(t) = &tcfg {
                 o.desired.profile = t.profile.clone();
@@ -660,7 +685,7 @@ impl Project {
     }
 
     pub(super) async fn execute(&self, t: &Target, sess: &mut postgres::Session, pr: &PlanResult, command: &str) -> postgres::Res<()> {
-        let d = &pr.desired;
+        let Some(d) = &pr.desired else { return Ok(()) };
         let operation = pr.pending_override.as_ref().and_then(|p| p.operation.clone());
         if self.untrusted && (!pr.customs.is_empty() || operation.is_some()) {
             return Err(Box::new(Rejected(untrusted_sql("custom or operation SQL".into()))));

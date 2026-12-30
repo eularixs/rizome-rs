@@ -112,13 +112,14 @@ async fn locked(rel: &Release, file: &Path, installs: &mut [Install], o: &Produc
         let prefixed = format!("{}: ", i.name);
         let (Some((project, desired)), Some(target)) = (&mut i.loaded, &i.target) else { unreachable!("loaded and locked above") };
         let d = desired.take().expect("checked once");
-        let plan = PlanOptions { db: i.name.clone(), allow_hazards: o.allow_hazards.clone(), ..Default::default() };
+        let plan = PlanOptions { db: i.name.clone(), allow_hazards: o.allow_hazards.clone(),
+            batch_delay: std::time::Duration::from_millis(100), ..Default::default() };
         match project.plan_on(target, &plan, d).await {
             Err(e) => errs.extend(prefix(e, &prefixed)),
             Ok(mut pr) => {
                 res.errors.extend(prefix(std::mem::take(&mut pr.errors), &prefixed));
                 res.errors.extend(prefix(std::mem::take(&mut pr.warnings), &prefixed));
-                if pr.current.version == pr.desired.version && pr.current.snapshot == pr.desired.snapshot
+                if pr.desired.as_ref().is_some_and(|d| pr.current.version == d.version && pr.current.snapshot == d.snapshot)
                     && pr.plan.as_ref().is_none_or(|p| p.empty()) && pr.changes.is_empty() {
                     status.status = STATUS_ALREADY;
                 }

@@ -354,6 +354,13 @@ async fn an_untrusted_project_never_evaluates_an_annotation() {
         exec(&c.t.db, "INSERT INTO rizome_migration.expand VALUES ('table:public.account', 'column:public.account.n', 'ready', '{}')").await;
         not_allowed(u.plan(c.options()).await, "plan with an open change");
         not_allowed(u.apply(c.options(), "test").await, "apply with an open change");
+        for (what, o) in [("contract", c.contract()), ("abort", c.abort())] {
+            not_allowed(u.apply(o, "test").await, what);
+        }
+        exec(&c.t.db, "DELETE FROM rizome_migration.expand").await;
+        for (what, o) in [("contract", c.contract()), ("abort", c.abort())] {
+            not_allowed(u.apply(o, "test").await, what);
+        }
         c.end().await;
     }
 }
@@ -418,6 +425,14 @@ async fn int(db: &PgPool, q: &str) -> i64 {
     db::query_scalar(q).fetch_one(db).await.unwrap()
 }
 
+fn contract(url: &str) -> PlanOptions {
+    PlanOptions { db: url.into(), phase: "contract".into(), ..Default::default() }
+}
+
+fn abort(url: &str) -> PlanOptions {
+    PlanOptions { db: url.into(), abort: true, ..Default::default() }
+}
+
 impl Case {
     async fn seeded(name: &str, major: i32, before: &str, seed: &str) -> Case {
         let c = Case::new(name, major, before).await;
@@ -429,6 +444,14 @@ impl Case {
 
     fn expand(&self) -> PlanOptions {
         PlanOptions { batch_size: 100, ..self.options() }
+    }
+
+    fn contract(&self) -> PlanOptions {
+        contract(&self.t.url)
+    }
+
+    fn abort(&self) -> PlanOptions {
+        abort(&self.t.url)
     }
 
     async fn int(&self, q: &str) -> i64 {
@@ -462,8 +485,11 @@ impl Case {
     }
 
     fn stop(&self, url: &str, point: &str) {
+        self.stop_with(PlanOptions { db: url.into(), ..self.expand() }, point);
+    }
+
+    fn stop_with(&self, mut o: PlanOptions, point: &str) {
         let (dir, at) = (self.dir.clone(), point.to_string());
-        let mut o = PlanOptions { db: url.into(), ..self.expand() };
         o.hook = hook(move |p| assert!(p != at, "stop here"));
         let stopped = std::thread::spawn(move || {
             let p = app::open(&dir, false).unwrap();
@@ -661,6 +687,7 @@ async fn a_positional_insert_is_refused_until_contract() {
             assert_eq!(c.int("SELECT count(*) FROM account").await, count, "something was stored");
             exec(&c.t.db, named).await;
             exec(&c.t.db, &format!("UPDATE account SET {old} = NULL; DELETE FROM account WHERE false")).await;
+            c.applied(PlanOptions { allow_hazards: vec!["all".into()], force_contract: true, ..c.contract() }).await;
             c.end().await;
         }
     }
@@ -705,7 +732,10 @@ fn expand_crash_child() {
     let Ok(dir) = std::env::var("RZ_CRASH_DIR") else { return };
     let at: usize = std::env::var("RZ_CRASH_AT").unwrap().parse().unwrap();
     let calls = AtomicUsize::new(0);
-    let o = PlanOptions { db: std::env::var("RZ_CRASH_URL").unwrap(), allow_hazards: vec!["all".into()], batch_size: 100,
+    let mode = std::env::var("RZ_CRASH_MODE").unwrap_or_default();
+    let phase = if mode == "contract" { "contract".into() } else { String::new() };
+    let o = PlanOptions { db: std::env::var("RZ_CRASH_URL").unwrap(), allow_hazards: vec!["all".into()], batch_size: 100, phase,
+        abort: mode == "abort",
         hook: hook(move |point| {
             if calls.fetch_add(1, SeqCst) + 1 == at {
                 println!("\nKILL {point}");
@@ -719,9 +749,9 @@ fn expand_crash_child() {
     });
 }
 
-fn crash(c: &Case, k: usize) -> Option<String> {
+fn crash(c: &Case, mode: &str, k: usize) -> Option<String> {
     let out = Command::new(std::env::current_exe().unwrap()).args(["expand_crash_child", "--exact", "--ignored", "--nocapture"])
-        .env("RZ_CRASH_DIR", &c.dir).env("RZ_CRASH_URL", &c.t.url).env("RZ_CRASH_AT", k.to_string()).output().unwrap();
+        .env("RZ_CRASH_DIR", &c.dir).env("RZ_CRASH_URL", &c.t.url).env("RZ_CRASH_AT", k.to_string()).env("RZ_CRASH_MODE", mode).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     if let Some((_, point)) = text.split_once("KILL ").filter(|_| !out.status.success()) {
         return Some(point.lines().next().unwrap().to_string());
@@ -734,25 +764,45 @@ fn crash(c: &Case, k: usize) -> Option<String> {
 #[ignore]
 async fn expand_resumes_after_being_killed_at_every_point() {
     for major in majors() {
-        let mut points = Vec::new();
-        for k in 1.. {
-            let c = Case::seeded(&format!("crash{k}"), major, RESUME_BEFORE, RESUME_SEED).await;
-            c.after(&resume_after());
-            let Some(point) = crash(&c, k) else {
+        for mode in ["expand", "contract", "abort"] {
+            let mut points = Vec::new();
+            for k in 1.. {
+                let c = Case::seeded(&format!("crash-{mode}{k}"), major, RESUME_BEFORE, RESUME_SEED).await;
+                let start = c.text(CATALOG).await;
+                c.after(&resume_after());
+                match mode {
+                    "contract" => drop(c.applied(c.expand()).await),
+                    "abort" => c.stop(&c.t.url, "ready"),
+                    _ => {}
+                }
+                let Some(point) = crash(&c, mode, k) else {
+                    c.end().await;
+                    break;
+                };
+                exec(&c.t.db, RESUME_WRITE).await;
+                match mode {
+                    "contract" => c.after_crash(c.contract()).await,
+                    "abort" => {
+                        c.after_crash(c.abort()).await;
+                        assert_eq!(c.text(CATALOG).await, start, "killed at {point}: abort left something");
+                        c.applied(c.expand()).await;
+                        c.applied(c.contract()).await;
+                    }
+                    _ => {
+                        c.after_crash(c.expand()).await;
+                        c.applied(c.contract()).await;
+                    }
+                }
+                assert_eq!((c.int(RESUME_VALUES).await, c.int("SELECT count(*) FROM account").await), (0, 250), "killed at {point}");
+                assert_eq!(c.text(N_TYPE).await, "bigint", "killed at {point}");
+                assert_eq!(c.int("SELECT count(*) FROM rizome_migration.expand").await, 0, "killed at {point}");
+                c.clean().await;
+                points.push(point);
                 c.end().await;
-                break;
-            };
-            exec(&c.t.db, RESUME_WRITE).await;
-            c.after_crash(c.expand()).await;
-            assert_eq!((c.int(RESUME_VALUES).await, c.int("SELECT count(*) FROM account").await), (0, 250), "killed at {point}");
-            assert_eq!(c.text(N_TYPE).await, "bigint", "killed at {point}");
-            assert_eq!(c.int("SELECT count(*) FROM rizome_migration.expand WHERE phase <> 'swapped'").await, 0, "killed at {point}");
-            c.clean().await;
-            points.push(point);
-            c.end().await;
+            }
+            println!("pg{major} {mode}: killed at {} points: {}", points.len(), points.join(" "));
+            assert!(points.len() >= if mode == "expand" { 11 } else { 2 }, "{mode}: {points:?}");
         }
-        println!("pg{major}: killed at {} points: {}", points.len(), points.join(" "));
-        assert!(points.len() > 10, "{points:?}");
     }
 }
 
@@ -800,7 +850,8 @@ async fn expand_survives_a_terminated_apply() {
             }), ..c.expand() };
             let r = c.p.apply(o, "test").await.unwrap_or_else(|e| panic!("{}", errors_string(&e)));
             assert!(!r.applied, "terminated apply was applied");
-            if let Some(w) = waiter.lock().unwrap().take() {
+            let waited = waiter.lock().unwrap().take();
+            if let Some(w) = waited {
                 assert!(w.join().unwrap(), "the index build never waited");
                 assert_eq!(c.int("SELECT count(*) FROM pg_index WHERE NOT indisvalid").await, 1, "no invalid twin left behind");
             }
@@ -882,23 +933,44 @@ async fn expand_gives_up_after_too_many_lock_timeouts() {
 async fn an_open_change_blocks_other_work_on_the_table() {
     for major in majors() {
         let c = Case::seeded("open", major, RESUME_BEFORE, RESUME_SEED).await;
+        let start = c.text(CATALOG).await;
+        c.applied(c.contract()).await;
+        c.applied(c.abort()).await;
         let after = resume_after();
         c.after(&after);
         for point in ["prepared", "batch-uncommitted", "backfilled", "ready"] {
             c.stop(&c.t.url, point);
+            c.refused(c.contract(), "EXPAND_IN_PROGRESS").await;
             for changed in [after.replacen("n bigint", "n numeric", 1), after.replacen("from integer", "from integer using n + 1", 1)] {
                 c.after(&changed);
                 c.refused(c.expand(), "EXPAND_SPEC_CHANGED").await;
             }
             c.after(&after);
+            c.applied(c.abort()).await;
+            assert_eq!(c.text(CATALOG).await, start, "abort at {point} left something");
+            assert_eq!(c.int("SELECT count(*) FROM rizome_migration.expand").await, 0);
         }
-        exec(&c.t.db, "UPDATE rizome_migration.expand SET phase = 'aborting'").await;
+
+        c.stop(&c.t.url, "ready");
+        exec(&c.t.db, "ALTER TABLE account DISABLE TRIGGER \"~rizome_sync\"").await;
+        c.refused(c.expand(), "EXPAND_STATE_CHANGED").await;
+        c.applied(c.abort()).await;
+
+        c.stop(&c.t.url, "ready");
+        c.stop_with(c.abort(), "aborting");
+        exec(&c.t.db, "INSERT INTO account (id, n) VALUES (600, 600)").await;
+        exec(&c.t.db, "UPDATE account SET n = 1 WHERE id = 1").await;
+        exec(&c.t.db, "UPDATE account SET n = 1 WHERE id = 1").await;
+        exec(&c.t.db, "DELETE FROM account WHERE id = 600").await;
         let got = c.refused(c.expand(), "EXPAND_IN_PROGRESS").await;
         assert!(got.contains("an abort of this change did not finish"), "{got}");
-        exec(&c.t.db, "UPDATE rizome_migration.expand SET phase = 'ready'").await;
+        c.after_crash(c.abort()).await;
+        exec(&c.t.db, "UPDATE account SET n = 1 WHERE id = 1").await;
+
         c.applied(c.expand()).await;
         let st = c.p.status(&c.t.url, "").await.unwrap_or_else(|e| panic!("{}", errors_string(&e)));
         assert!(st.expand.len() == 1 && st.expand[0].phase == "swapped", "{st:?}");
+        c.refused(c.abort(), "EXPAND_IN_PROGRESS").await;
         c.after(&after.replacen("n bigint", "n numeric", 1));
         c.refused(c.expand(), "EXPAND_SPEC_CHANGED").await;
         c.after(&after.replacen("  id int PRIMARY KEY,\n", "  id int PRIMARY KEY,\n  extra int,\n", 1));
@@ -907,13 +979,10 @@ async fn an_open_change_blocks_other_work_on_the_table() {
         assert!(pr.errors.iter().any(|e| e.code == "EXPAND_IN_PROGRESS"), "force: {}", errors_string(&pr.errors));
         c.after(&after.replacen("CREATE TABLE other (id int PRIMARY KEY);", "CREATE TABLE other (id int PRIMARY KEY, note text);", 1));
         c.applied(c.expand()).await;
-        c.end().await;
-
-        let c = Case::seeded("disabled", major, RESUME_BEFORE, RESUME_SEED).await;
-        c.after(&resume_after());
-        c.stop(&c.t.url, "ready");
-        exec(&c.t.db, "ALTER TABLE account DISABLE TRIGGER \"~rizome_sync\"").await;
-        c.refused(c.expand(), "EXPAND_STATE_CHANGED").await;
+        exec(&c.t.db, "ALTER TABLE account DISABLE TRIGGER \"~rizome_retire\"").await;
+        c.refused(c.contract(), "EXPAND_STATE_CHANGED").await;
+        exec(&c.t.db, "ALTER TABLE account ENABLE ALWAYS TRIGGER \"~rizome_retire\"").await;
+        assert_eq!(c.int("SELECT count(*) FROM pg_attribute WHERE attrelid = 'account'::regclass AND attname LIKE '\\_\\_rz\\_old%'").await, 1, "old column is gone");
         c.end().await;
     }
 }
@@ -936,7 +1005,9 @@ async fn expand_needs_the_owner() {
         c.refused(as_owner(&c), "EXPAND_REFUSED").await;
         exec(&c.t.db, &format!("ALTER TABLE account OWNER TO {role}")).await;
         c.stop(&owner, "ready");
-        c.after_crash(as_owner(&c)).await;
+        c.after_crash(abort(&owner)).await;
+        c.applied(as_owner(&c)).await;
+        c.applied(contract(&owner)).await;
         c.clean_as(&owner).await;
         c.drop_role(&role).await;
         admin.drop_db().await;
@@ -985,8 +1056,11 @@ async fn expand_keeps_user_triggers() {
             assert_eq!(got, want);
         }).await;
         write("after apply");
+        c.applied(c.contract()).await;
+        write("contracted");
         let w = writes.load(SeqCst) as i64;
         assert_eq!(c.text(N_TYPE).await, "bigint");
+        assert_eq!(c.text(LEFTOVER).await, "0");
         assert_eq!(c.int("SELECT count(*) FROM account WHERE id <> 1 AND (n <> id OR touched <> 0 OR n IS NULL)").await, 0);
         assert_eq!(c.int("SELECT count(*) FROM account").await, 300 + w);
         c.clean().await;
@@ -1014,6 +1088,8 @@ async fn expand_under_forced_row_security_keeps_column_grants() {
             }
         }).await;
         write("after apply");
+        c.applied(c.contract()).await;
+        write("contracted");
         let w = writes.load(SeqCst) as i64;
         assert_eq!(c.text(N_TYPE).await, "bigint");
         assert_eq!(c.int("SELECT count(*) FROM account WHERE id <> 1 AND n IS DISTINCT FROM id").await, 0);
@@ -1044,6 +1120,7 @@ async fn expand_keeps_replica_role_writes() {
             }
         }).await;
         write("after apply");
+        c.applied(c.contract()).await;
         let w = writes.load(SeqCst) as i64;
         assert_eq!(c.text(N_TYPE).await, "bigint");
         assert_eq!(c.int(&format!("SELECT count(*) FROM account WHERE n IS DISTINCT FROM CASE WHEN id BETWEEN 2 AND {} THEN -id ELSE id END", 1 + w)).await, 0);
@@ -1084,6 +1161,9 @@ async fn expand_two_tables_at_once() {
         assert_eq!(r.plan.expand.len(), 2);
         assert_eq!(c.int("SELECT count(*) FROM rizome_migration.expand").await, 2);
         c.clean().await;
+        c.applied(c.contract()).await;
+        assert_eq!(c.int("SELECT count(*) FROM rizome_migration.expand").await, 0);
+        assert_eq!(c.int("SELECT count(*) FROM information_schema.columns WHERE column_name LIKE '\\_\\_rz\\_%'").await, 0);
         assert_eq!(c.text(N_TYPE).await, "bigint");
         assert_eq!(c.text("SELECT data_type::text FROM information_schema.columns WHERE table_name = 'ledger' AND column_name = 'total'").await, "numeric");
         assert_eq!(c.int("SELECT count(*) FROM information_schema.columns WHERE table_name = 'note' AND column_name = 'body'").await, 1);
@@ -1099,10 +1179,14 @@ async fn expand_refuses_to_swap_rows_that_stay_different() {
         CREATE TRIGGER a_frozen BEFORE UPDATE ON account FOR EACH ROW WHEN (OLD.id = 7) EXECUTE FUNCTION frozen();\n";
     for major in majors() {
         let c = Case::seeded("frozen", major, &format!("{BASE}{SKIP}"), "INSERT INTO account SELECT g, g FROM generate_series(1, 300) g").await;
+        let before = c.text(CATALOG).await;
         c.after(&wide(SKIP));
         let r = c.p.apply(c.expand(), "test").await.unwrap_or_else(|e| panic!("{}", errors_string(&e)));
         assert!(!r.applied && r.plan.errors.iter().any(|e| e.code == "EXPAND_VERIFY_FAILED"), "{}", errors_string(&r.plan.errors));
         assert_eq!(c.text(N_TYPE).await, "integer");
+        assert_eq!(c.int("SELECT count(*) FROM account WHERE n = id").await, 300);
+        c.applied(c.abort()).await;
+        assert_eq!(c.text(CATALOG).await, before);
         assert_eq!(c.int("SELECT count(*) FROM account WHERE n = id").await, 300);
         c.end().await;
     }
@@ -1266,11 +1350,25 @@ async fn expand_with_continuous_writers() {
             let (seen, counts) = (points.clone(), done.clone());
             c.after(case.after);
             let r = c.applied(PlanOptions { batch_delay: Duration::from_millis(20), hook: hook(move |point| {
-                if point != "swap-uncommitted" && point != "batch-uncommitted" {
+                if !point.ends_with("-uncommitted") {
                     progress(&counts);
                 }
                 seen.lock().unwrap().push((point.to_string(), counts.iter().map(|d| d.load(SeqCst)).sum()));
             }), ..c.expand() }).await;
+            progress(&done);
+            let seen = points.clone();
+            let counts = done.clone();
+            let mut close = PlanOptions { hook: hook(move |point| {
+                if !point.ends_with("-uncommitted") {
+                    progress(&counts);
+                }
+                seen.lock().unwrap().push((point.to_string(), 0));
+            }), ..c.contract() };
+            if case.value == "age" {
+                c.refused(close.clone(), "EXPAND_UNFILLED").await;
+                (close.force_contract, close.allow_hazards) = (true, vec!["DELETES_DATA".into()]);
+            }
+            c.applied(close).await;
             progress(&done);
             stop.store(true, SeqCst);
             let mut truth: BTreeMap<String, String> = Default::default();
@@ -1285,9 +1383,9 @@ async fn expand_with_continuous_writers() {
             let got = case.rows(&c).await;
             let bad: Vec<_> = truth.iter().filter(|(k, v)| got.get(*k) != Some(v)).take(10).collect();
             assert!(bad.is_empty() && got.len() == truth.len(), "{}: wrong or lost {bad:?}, {} rows, want {}", case.name, got.len(), truth.len());
-            let points = points.lock().unwrap();
+            let points = points.lock().unwrap().clone();
             let at = |name: &str| points.iter().filter(|p| p.0 == name).map(|p| p.1).collect::<Vec<_>>();
-            assert!(r.plan.expand.len() == 1 && at("backfilled").len() == 1 && at("swapped").len() == 1, "not an expand: {points:?}");
+            assert!(r.plan.expand.len() == 1 && at("backfilled").len() == 1 && at("swapped").len() == 1 && at("contracted").len() == 1, "not an expand: {points:?}");
             let during = at("backfilled")[0] - at("prepared")[0];
             assert!(during >= WRITERS * 20, "only {during} writes during the backfill");
             println!("{} pg{major}: {during} writes during the backfill, {} batches", case.name, at("batch-uncommitted").len());
@@ -1295,4 +1393,152 @@ async fn expand_with_continuous_writers() {
             c.end().await;
         }
     }
+}
+
+#[tokio::test]
+#[ignore]
+async fn expand_contract_refuses_unfilled_rows() {
+    for major in majors() {
+        let c = Case::seeded("unfilled", major, BASE, "INSERT INTO account SELECT g, g FROM generate_series(1, 30) g").await;
+        c.after(&wide(""));
+        c.applied(PlanOptions { skip_backfill: true, ..c.expand() }).await;
+        for q in ["UPDATE account SET n = 1 WHERE id = 1", "UPDATE account SET n = 2 WHERE id = 2", "UPDATE account SET n = NULL WHERE id = 2"] {
+            exec(&c.t.db, q).await;
+        }
+        let got = c.refused(c.contract(), "EXPAND_UNFILLED").await;
+        assert!(got.contains("28 row(s)"), "{got}");
+        let mut forced = PlanOptions { force_contract: true, ..c.contract() };
+        let errs = c.p.apply(forced.clone(), "test").await.err().expect("force without the hazard");
+        assert!(errs.iter().any(|e| e.code == app::CODE_HAZARD), "{}", errors_string(&errs));
+        forced.allow_hazards = vec!["DELETES_DATA".into()];
+        c.applied(forced).await;
+        c.clean().await;
+        assert_eq!(c.int("SELECT count(*) FROM rizome_migration.expand").await, 0);
+        assert_eq!(c.int("SELECT count(*) FROM rizome_migration.audit WHERE result = 'contracted'").await, 1);
+        c.end().await;
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn expand_is_suggested_for_a_large_table_and_check_validates() {
+    let major = *majors().last().unwrap();
+    let c = Case::new("suggest", major, BASE).await;
+    c.after("CREATE TABLE account (id int PRIMARY KEY, n bigint);\n");
+    let suggested = |r: &app::PlanResult| r.warnings.iter().any(|e| e.code == "EXPAND_SUGGESTED");
+    let plan = || async { c.p.plan(c.options()).await.unwrap_or_else(|e| panic!("{}", errors_string(&e))) };
+    let r = plan().await;
+    assert!(!suggested(&r), "suggested for a small table: {}", errors_string(&r.warnings));
+    app::EXPAND_SUGGEST_SIZE.store(0, SeqCst);
+    let r = plan().await;
+    app::EXPAND_SUGGEST_SIZE.store(1 << 30, SeqCst);
+    assert!(suggested(&r) && r.errors.is_empty(), "not suggested: {} {}", errors_string(&r.warnings), errors_string(&r.errors));
+    c.applied(c.options()).await;
+    for (using, ok) in [("", true), (" using n::bigint", true), (" using missing", false)] {
+        c.after(&annotated(&format!("from integer{using}"), "n bigint", ""));
+        let got = check(&c.p).await;
+        assert_eq!(got.is_empty(), ok, "{using:?}: {}", errors_string(&got));
+    }
+    c.end().await;
+}
+
+fn cli(dir: &Path, code: i32, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_rizome")).arg("-C").arg(dir).args(args).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(code), "{args:?}\n{text}");
+    text
+}
+
+#[tokio::test]
+#[ignore]
+async fn expand_cli_flags() {
+    let major = *majors().last().unwrap();
+    let c = Case::seeded("cli", major, BASE, "INSERT INTO account SELECT g, g FROM generate_series(1, 20) g").await;
+    c.after(&wide(""));
+    let db = c.t.url.as_str();
+    let run = |code, args: &[&str]| cli(&c.dir, code, &[&[args[0], "--db", db], &args[1..]].concat());
+    let out = run(1, &["plan", "--skip-backfill"]);
+    assert!(out.contains("EXPAND_DATA_HIDDEN") && !out.contains("backfill, in batches"), "{out}");
+    run(1, &["apply"]);
+    run(1, &["apply", "--phase", "expand", "--skip-backfill", "--allow-hazards", "EXPAND_APP_COMPAT"]);
+    run(0, &["apply", "--skip-backfill", "--batch-size", "7", "--batch-delay", "1ms", "--allow-hazards", "all"]);
+    let out = run(0, &["status", "--json"]);
+    assert!(out.replace(": ", ":").contains("\"phase\":\"swapped\""), "{out}");
+    for bad in [&["apply", "--phase", "later"][..], &["apply", "--abort", "--phase", "contract"], &["apply", "--force"]] {
+        run(2, bad);
+    }
+    run(1, &["apply", "--abort"]);
+    assert!(run(1, &["apply", "--phase", "contract"]).contains("EXPAND_UNFILLED"));
+    run(2, &["apply", "--phase", "contract", "--force"]);
+    let out = run(0, &["apply", "--phase", "contract", "--force", "--allow-hazards", "DELETES_DATA"]);
+    assert!(out.contains("contracted column:public.account.n"), "{out}");
+    let out = run(0, &["apply", "--abort"]);
+    assert!(out.contains("nothing to do"), "{out}");
+    c.end().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn expand_by_product_install_and_offline_bundle() {
+    let c = Case::new("release", *majors().last().unwrap(), BASE).await;
+    put(&c.dir, "profiles/main.profile", "profile \"main\" {\n  revision = 1\n  nodes = [\"*\"]\n}\n");
+    let out = c.dir.with_extension("release");
+    std::fs::create_dir_all(&out).unwrap();
+    let (key, public) = app::keygen(&out.join("k").to_string_lossy()).unwrap();
+    let mut bundles = Vec::new();
+    for (version, schema) in [("1.0.0", BASE.to_string()), ("2.0.0", wide(""))] {
+        c.after(&schema);
+        git(&c.dir, &["add", "-A"]);
+        git(&c.dir, &["commit", "-q", "--allow-empty", "-m", version]);
+        let p = app::open(&c.dir, false).unwrap();
+        p.create_version("main", version).await.unwrap_or_else(|e| panic!("{}", errors_string(&e)));
+        let to = out.join("bundles").join(version);
+        let bundle = p.bundle(&app::BundleOptions { version: format!("main/{version}"), out: to.to_string_lossy().into_owned(), key: key.clone(),
+            ..Default::default() }).await.unwrap_or_else(|e| panic!("{}", errors_string(&e)));
+        put(&out, &format!("products/clinic/{version}.hcl"), &format!(
+            "product \"clinic\" {{\n  release = \"{version}\"\n\n  database \"main\" {{\n    bundle  = \"../../bundles/{version}/main-{version}.bundle\"\n    version = \"main/{version}\"\n  }}\n}}\n"));
+        bundles.push(bundle);
+    }
+    for major in majors() {
+        for offline in [false, true] {
+            let t = temp(major).await;
+            let ship = |version: usize, hazards: &'static str| {
+                let (out, public, url, bundles) = (out.clone(), public.clone(), t.url.clone(), bundles.clone());
+                async move {
+                    if offline {
+                        let dir = bundles[version - 1].clone();
+                        let o = PlanOptions { db: url, allow_hazards: hazards.split(',').filter(|h| !h.is_empty()).map(Into::into).collect(),
+                            batch_size: 100, desired: app::DesiredOptions { bundle: dir.to_string_lossy().into_owned(), pub_key: public, ..Default::default() },
+                            ..Default::default() };
+                        let r = app::open(&dir, false).unwrap().apply(o, "test").await.unwrap_or_else(|e| panic!("{}", errors_string(&e)));
+                        r.applied
+                    } else {
+                        let (release, db) = (format!("clinic/{version}.0.0"), format!("main={url}"));
+                        let mut args = vec!["--json", "product", "install", &release, "--pubkey", &public, "--db", &db];
+                        if !hazards.is_empty() {
+                            args.extend(["--allow-hazards", hazards]);
+                        }
+                        let o = Command::new(env!("CARGO_BIN_EXE_rizome")).arg("-C").arg(&out).args(args).output().unwrap();
+                        let v = String::from_utf8_lossy(&o.stdout).replace(": ", ":");
+                        v.contains("\"installed\":true")
+                    }
+                }
+            };
+            assert!(ship(1, "all").await, "pg{major} offline={offline}: first install");
+            exec(&t.db, "INSERT INTO account SELECT g, g FROM generate_series(1, 300) g").await;
+            assert!(!ship(2, "").await, "pg{major} offline={offline}: installed without approval");
+            assert_eq!(text(&t.db, N_TYPE).await, "integer");
+            assert!(ship(2, "all").await, "pg{major} offline={offline}: expand install");
+            assert!(ship(2, "all").await, "pg{major} offline={offline}: again");
+            assert_eq!(text(&t.db, N_TYPE).await, "bigint");
+            assert_eq!(int(&t.db, "SELECT count(*) FROM rizome_migration.expand").await, 1);
+            c.applied(contract(&t.url)).await;
+            assert_eq!(int(&t.db, "SELECT count(*) FROM account WHERE n = id").await, 300);
+            assert_eq!(text(&t.db, LEFTOVER).await, "0");
+            c.clean_as(&t.url).await;
+            t.drop_db().await;
+        }
+    }
+    std::fs::remove_dir_all(&out).unwrap();
+    c.end().await;
 }

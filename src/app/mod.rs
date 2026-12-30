@@ -24,6 +24,7 @@ mod product;
 mod expand;
 
 pub use expand::ExpandInfo;
+pub use expand::EXPAND_SUGGEST_SIZE;
 use expand::*;
 pub(crate) use product::*;
 pub use dev::*;

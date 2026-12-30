@@ -3,6 +3,7 @@ use crate::model::Pos;
 use crate::postgres::{Catalog, Column, ColumnFacts, ExpandColumn, ExpandRow, ExpandSpec, ExpandStatements, Hazard, Plan, Target};
 use crate::tree::Change;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ExpandInfo {
@@ -357,6 +358,110 @@ impl Project {
     }
 }
 
+pub static EXPAND_SUGGEST_SIZE: AtomicI64 = AtomicI64::new(1 << 30);
+
+impl Project {
+    pub(super) async fn close_expand(&self, url: &str, o: &PlanOptions, command: &str) -> Result<ApplyResult, Errors> {
+        if self.untrusted {
+            let flag = if o.abort { "--abort" } else { "--phase contract" };
+            return Err(untrusted_sql(format!("the recorded expand/contract statements of {flag}")));
+        }
+        let force = o.force_contract && o.allow_hazards.iter().any(|h| h == "all" || h == "DELETES_DATA");
+        if o.force_contract && !force {
+            return Err(fail(CODE_HAZARD, "DATA LOSS: DELETES_DATA: --force drops old values that have no new one",
+                "approve it: --allow-hazards DELETES_DATA"));
+        }
+        let t = postgres::open_target(url).await
+            .map_err(|e| fail(CODE_TARGET_DOWN, e.to_string(), "check the target URL and that the database is up"))?;
+        let r = async {
+            let mut sess = lock_target(&t).await?;
+            let r = self.close_locked(&t, &mut sess, o, force, command).await;
+            sess.unlock().await;
+            r
+        }
+        .await;
+        t.close().await;
+        r
+    }
+
+    async fn close_locked(&self, t: &Target, sess: &mut postgres::Session, o: &PlanOptions, force: bool, command: &str)
+        -> Result<ApplyResult, Errors> {
+        let down = |e: String| fail(CODE_TARGET_DOWN, e, "");
+        let major = {
+            let mut c = t.db.acquire().await.map_err(|e| down(e.to_string()))?;
+            postgres::server_major(&mut c).await.map_err(|e| down(e.to_string()))?
+        };
+        let (_, ts) = t.read().await.map_err(|e| down(e.to_string()))?;
+        let open = t.expands().await.map_err(|e| down(e.to_string()))?;
+        let mut plan = Plan { cost: "nothing to do".into(), ..Default::default() };
+        let done = if o.abort { "aborted" } else { "contracted" };
+        let rec = postgres::Record { actor: self.author(), command: command.into(), version: ts.version.clone(), snapshot: ts.snapshot.clone(),
+            from: ts.snapshot.clone(), ..Default::default() };
+        let mut rows: Vec<&ExpandRow> = open.iter().filter(|r| (r.phase == postgres::PHASE_SWAPPED) != o.abort).collect();
+        if rows.is_empty() {
+            rows = open.iter().collect();
+        }
+        let (mut expand, mut errors, mut applied) = (Vec::new(), Errors::new(), true);
+        for row in rows {
+            let run = postgres::ExpandRun { spec: row.spec.clone(), column: Default::default(), record: &rec, declared: None, last: false,
+                force, batch_size: 0, batch_delay: Default::default(), hook: o.hook.clone() };
+            let out = if o.abort { sess.abort(run).await } else { sess.contract(run).await };
+            if let Err(e) = out {
+                match e.downcast::<postgres::Rejected>() {
+                    Ok(refused) => errors.extend(refused.0),
+                    Err(e) => errors.push(model::Error::new(CODE_APPLY_FAILED, "", Pos::default(), e.to_string(),
+                        "fix the cause, then run the same command again")),
+                }
+                applied = false;
+                break;
+            }
+            let mut info = ExpandInfo::from(row.clone());
+            info.phase = done.into();
+            expand.push(info);
+            plan.cost = format!("expand/contract: {done}");
+        }
+        Ok(ApplyResult { applied, plan: PlanResult { target: o.db.clone(), database: String::new(), major, current: ts, desired: None,
+            drift: vec![], bases: None, changes: vec![], requirements: vec![], gates: vec![], plan: Some(plan), sql: String::new(),
+            differs_from_reviewed: None, errors, warnings: vec![], overrides: vec![], operations: vec![], expand, jobs: vec![],
+            options: o.clone(), suggest: vec![], pending_override: None, customs: Default::default() } })
+    }
+
+    pub(super) async fn suggest_expand(&self, desired: &Desired, changes: &[Change], t: &Target, live: &Catalog, want: &TempDB,
+        declared: postgres::Declared<'_>) -> Errors {
+        let changed: Vec<(&Change, &model::Node)> = changes.iter()
+            .filter(|c| c.op == "changed" && c.id.starts_with("column:"))
+            .filter_map(|c| desired.loaded.schema.nodes.get(&c.id).filter(|n| n.expand.is_none()).map(|n| (c, n)))
+            .collect();
+        let mut out = Errors::new();
+        if changed.is_empty() {
+            return out;
+        }
+        let Ok(want) = postgres::read_catalog(&want.db, declared).await else { return out };
+        let size = EXPAND_SUGGEST_SIZE.load(Ordering::Relaxed);
+        for (ch, n) in changed {
+            let table = model::id(model::Kind::Table, &n.schema, &n.name, "");
+            let (Some(from), Some(to)) = (column_of(live, &table, &n.sub), column_of(&want, &table, &n.sub)) else { continue };
+            if from.typ == to.typ {
+                continue;
+            }
+            let c = ExpandColumn { node: ch.id.clone(), table_node: table, schema: n.schema.clone(), table: n.name.clone(), name: n.sub.clone(),
+                from: from.typ.clone(), to: from.typ.clone(), collation: from.collation.clone(), default: from.default.clone(),
+                not_null: from.not_null, ..Default::default() };
+            if !postgres::rewrites_large(&t.db, &c, &to.typ, size).await.unwrap_or(false) {
+                continue;
+            }
+            let Ok(facts) = postgres::inspect_column(&t.db, live, &c).await else { continue };
+            if !facts.refusals().is_empty() || !facts.has_key() {
+                continue;
+            }
+            out.push(expand_error(postgres::CODE_EXPAND_SUGGESTED, &ch.id,
+                format!("changing {} to {} rewrites a large table while it is locked", from.typ, to.typ),
+                format!("add above the column: -- @rizome:expand from {}", from.typ)));
+        }
+        out
+    }
+}
+
 pub(super) fn add_expand(jobs: &[ExpandJob], plan: &mut Plan, sql: &mut String) -> Vec<ExpandInfo> {
     let mut out = Vec::new();
     if jobs.is_empty() {
@@ -401,7 +506,7 @@ pub(super) async fn run_expand(sess: &mut postgres::Session, r: &PlanResult, rec
     let batch_size = if r.options.batch_size == 0 { 5000 } else { r.options.batch_size };
     for (i, j) in r.jobs.iter().enumerate() {
         sess.expand(postgres::ExpandRun { spec: j.spec.clone(), column: j.column.clone(), record: &rec, declared, last: i + 1 == r.jobs.len(),
-            batch_size, batch_delay: r.options.batch_delay, hook: r.options.hook.clone() }).await?;
+            force: false, batch_size, batch_delay: r.options.batch_delay, hook: r.options.hook.clone() }).await?;
     }
     Ok(())
 }

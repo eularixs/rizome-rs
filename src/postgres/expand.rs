@@ -22,6 +22,8 @@ pub const CODE_EXPAND_CONVERSION: &str = "EXPAND_CONVERSION";
 pub const CODE_EXPAND_STATE_CHANGED: &str = "EXPAND_STATE_CHANGED";
 pub const CODE_EXPAND_LOCK_TIMEOUT: &str = "EXPAND_LOCK_TIMEOUT";
 pub const CODE_EXPAND_VERIFY: &str = "EXPAND_VERIFY_FAILED";
+pub const CODE_EXPAND_UNFILLED: &str = "EXPAND_UNFILLED";
+pub const CODE_EXPAND_SUGGESTED: &str = "EXPAND_SUGGESTED";
 
 pub const PHASE_NONE: &str = "none";
 pub const PHASE_EXPANDED: &str = "expanded";
@@ -225,6 +227,30 @@ pub struct ExpandRow {
     pub spec: ExpandSpec,
     pub phase: String,
     pub rows_done: i64,
+}
+
+pub async fn rewrites_large(db: &PgPool, c: &ExpandColumn, to: &str, size: i64) -> Res<bool> {
+    let r = db::query("SELECT pg_total_relation_size(to_regclass($1)),
+		to_regtype($2) = to_regtype($3) OR EXISTS (SELECT 1 FROM pg_cast WHERE castsource = to_regtype($2) AND casttarget = to_regtype($3) AND castmethod = 'b')")
+        .bind(qname(&c.schema, &c.table)).bind(&c.from).bind(to).fetch_optional(db).await?;
+    let Some(r) = r else { return Ok(false) };
+    if r.try_get::<i64, _>(0)? < size {
+        return Ok(false);
+    }
+    Ok(!r.try_get::<bool, _>(1)? || !widens(&c.from, to))
+}
+
+fn widens(from: &str, to: &str) -> bool {
+    let typmod = |t: &str| {
+        let (_, inner) = t.split_once('(')?;
+        let (inner, _) = inner.split_once(')')?;
+        let (size, scale) = inner.split_once(',').map_or((inner, ""), |(a, b)| (a, b));
+        Some((size.parse::<i64>().ok()?, scale.to_string()))
+    };
+    match (typmod(from), typmod(to)) {
+        (Some(a), Some(b)) => a.1 == b.1 && b.0 >= a.0,
+        (_, b) => b.is_none(),
+    }
 }
 
 pub fn pg_text(e: &db::Error) -> String {
