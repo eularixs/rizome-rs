@@ -18,8 +18,10 @@ pub struct ExpandInfo {
     pub statements: ExpandStatements,
 }
 
+#[derive(Clone)]
 pub(super) struct ExpandJob {
     spec: ExpandSpec,
+    column: ExpandColumn,
     scratch: ExpandSpec,
     phase: String,
     done: i64,
@@ -34,6 +36,14 @@ impl ExpandJob {
         let s = &self.spec;
         ExpandInfo { table: s.table.clone(), column: s.column.clone(), from: s.from.clone(), to: s.to.clone(), using: s.using.clone(),
             phase: self.phase.clone(), rows_done: self.done, rows: s.rows, statements: s.statements.clone() }
+    }
+}
+
+impl From<ExpandRow> for ExpandInfo {
+    fn from(r: ExpandRow) -> ExpandInfo {
+        let s = r.spec;
+        ExpandInfo { table: s.table, column: s.column, from: s.from, to: s.to, using: s.using, phase: r.phase, rows_done: r.rows_done, rows: s.rows,
+            statements: s.statements }
     }
 }
 
@@ -237,7 +247,7 @@ impl Project {
         let mut scratch = spec.clone();
         scratch.build(c, &source, want, a.major);
         if let Some(row) = row {
-            return Ok(ExpandJob { spec: row.spec.clone(), scratch, phase: row.phase.clone(), done: row.rows_done });
+            return Ok(ExpandJob { spec: row.spec.clone(), column: c.clone(), scratch, phase: row.phase.clone(), done: row.rows_done });
         }
         let taken = spec.name_taken(&a.t.db).await.map_err(read)?;
         if !taken.is_empty() {
@@ -249,7 +259,7 @@ impl Project {
             .map(|(id, h)| (id.clone(), h.clone())).collect();
         spec.watch = facts.watch();
         spec.build(c, facts, want, a.major);
-        Ok(ExpandJob { spec, scratch, phase: postgres::PHASE_NONE.into(), done: 0 })
+        Ok(ExpandJob { spec, column: c.clone(), scratch, phase: postgres::PHASE_NONE.into(), done: 0 })
     }
 
     pub(super) async fn plan_expand(&self, a: ExpandPlan<'_>) -> Result<(Vec<ExpandJob>, Errors), Errors> {
@@ -377,4 +387,21 @@ fn expand_hazards(s: &ExpandSpec) -> Vec<Hazard> {
         out.push(hazard(postgres::HAZARD_EXPAND_TRIGGERS, format!("{}: the backfill fires the triggers {}", s.column, s.triggers.join(", "))));
     }
     out
+}
+
+pub(super) async fn run_expand(sess: &mut postgres::Session, r: &PlanResult, rec: postgres::Record, declared: postgres::Declared<'_>) -> postgres::Res<()> {
+    let hold: BTreeSet<String> = r.jobs.iter().flat_map(|j| j.spec.expect.keys().cloned()).collect();
+    let plan = r.plan.clone().unwrap_or_default();
+    if !plan.empty() || r.changes.iter().any(|c| !hold.contains(&c.id)) {
+        let first = postgres::Record {
+            hold, version: r.current.version.clone(), snapshot: r.current.snapshot.clone(), plan_sql: plan.sql(), ..rec.clone()
+        };
+        sess.execute(&plan, &first, declared).await?;
+    }
+    let batch_size = if r.options.batch_size == 0 { 5000 } else { r.options.batch_size };
+    for (i, j) in r.jobs.iter().enumerate() {
+        sess.expand(postgres::ExpandRun { spec: j.spec.clone(), column: j.column.clone(), record: &rec, declared, last: i + 1 == r.jobs.len(),
+            batch_size, batch_delay: r.options.batch_delay, hook: r.options.hook.clone() }).await?;
+    }
+    Ok(())
 }

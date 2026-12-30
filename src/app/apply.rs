@@ -158,6 +158,9 @@ pub struct PlanOptions {
     pub force: bool,                // rizome force: ignore drift and bases, allow every hazard
     pub approve: bool,              // targets with require_approval
     pub skip_backfill: bool,
+    pub batch_size: usize,
+    pub batch_delay: std::time::Duration,
+    pub hook: Option<postgres::Hook>,
 }
 
 /// rizome plan (and the first half of apply).
@@ -193,6 +196,10 @@ pub struct PlanResult {
     pub operations: Vec<OperationUse>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub expand: Vec<ExpandInfo>,
+    #[serde(skip)]
+    pub(super) jobs: Vec<ExpandJob>,
+    #[serde(skip)]
+    pub(super) options: PlanOptions,
     #[serde(skip)]
     pub(super) pending_override: Option<Arc<PendingOverride>>,
     #[serde(skip)]
@@ -397,7 +404,7 @@ impl Project {
             errors.extend(blocked);
             return Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: d, drift, bases, changes, requirements,
                 gates, plan: Some(Plan::default()), sql: String::new(), differs_from_reviewed: None, errors, warnings, overrides: vec![], operations,
-                expand: vec![], pending_override: None, customs });
+                expand: vec![], jobs: vec![], options: o.clone(), pending_override: None, customs });
         }
         let operation = operation.cloned();
         let mut overrides = Vec::new();
@@ -529,7 +536,7 @@ impl Project {
             }
         }
         Ok(PlanResult { target: o.db.clone(), database, major, current: ts, desired: d, drift, bases, changes, requirements,
-            gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings, overrides, operations, expand, pending_override, customs })
+            gates, plan: Some(plan), sql, differs_from_reviewed, errors, warnings, overrides, operations, expand, jobs, options: o.clone(), pending_override, customs })
     }
 
     /// Copies the target's managed objects onto a scratch database.
@@ -658,9 +665,6 @@ impl Project {
         if self.untrusted && (!pr.customs.is_empty() || operation.is_some()) {
             return Err(Box::new(Rejected(untrusted_sql("custom or operation SQL".into()))));
         }
-        if !pr.expand.is_empty() {
-            return Err("expand/contract cannot run yet in this engine".into());
-        }
         let stored = t.read().await.map(|(s, _)| s).unwrap_or_default();
         let mut rec = Record {
             hashes: d.hashes.clone(), version: d.version.clone(), snapshot: d.snapshot.clone(), actor: self.author(),
@@ -690,6 +694,9 @@ impl Project {
                 return Err(Rejected(mismatch).into());
             }
             return Ok(());
+        }
+        if !pr.jobs.is_empty() {
+            return run_expand(sess, pr, rec, Some(&declared)).await;
         }
         let plan = pr.plan.clone().unwrap_or_default();
         sess.execute(&plan, &rec, Some(&declared)).await

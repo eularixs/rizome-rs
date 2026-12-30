@@ -7,7 +7,7 @@ use super::{first_line, open_pool, read_catalog_tx, read_target, Catalog, Custom
 use crate::db::{self, PgConnection, PgPool, PoolConnection, Row};
 use crate::graph;
 use crate::state::{NodeState, TargetState};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Creates the engine state on a target: applied hash per node, the current
 /// version, an audit log and a read-only hashes view for the data app.
@@ -171,6 +171,7 @@ pub struct Record {
     pub custom: BTreeMap<String, CustomRecord>,
     pub timeout: String,
     pub operation: Option<OperationRecord>,
+    pub hold: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -271,7 +272,7 @@ impl Session {
         Ok(())
     }
 
-    async fn audit(&mut self, rec: &Record, result: &str) {
+    pub(super) async fn audit(&mut self, rec: &Record, result: &str) {
         let _ = db::query(&format!("INSERT INTO {STATE_SCHEMA}.audit (actor, command, version, from_snapshot, to_snapshot, result, plan)
             VALUES ($1, $2, $3, $4, $5, $6, $7)"))
             .bind(&rec.actor).bind(&rec.command).bind(null_if(&rec.version)).bind(&rec.from).bind(&rec.snapshot).bind(result).bind(&rec.plan_sql)
@@ -291,6 +292,9 @@ pub(super) async fn write_state(tx: &mut PgConnection, cat: &mut Catalog, rec: &
         db::query(&format!("DELETE FROM {STATE_SCHEMA}.node_state WHERE node_id = $1")).bind(id).execute(&mut *tx).await?;
     }
     for id in rec.hashes.keys() {
+        if rec.hold.contains(id) {
+            continue;
+        }
         if skip.contains(&id.as_str()) {
             db::query(&format!("DELETE FROM {STATE_SCHEMA}.node_state WHERE node_id = $1")).bind(id).execute(&mut *tx).await?;
             continue;
@@ -308,7 +312,7 @@ pub(super) async fn write_state(tx: &mut PgConnection, cat: &mut Catalog, rec: &
     Ok(())
 }
 
-async fn upsert(q: &mut PgConnection, cat: &Catalog, rec: &Record, id: &str) -> Res<()> {
+pub(super) async fn upsert(q: &mut PgConnection, cat: &Catalog, rec: &Record, id: &str) -> Res<()> {
     let Some(n) = cat.graph.nodes.get(id) else {
         return Err(format!("after apply, {id} is missing from the database").into());
     };

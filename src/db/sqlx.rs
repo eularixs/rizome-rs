@@ -66,3 +66,11 @@ impl<'q> RawSql<'q> {
         db.execute(sqlx::raw_sql(self.0))
     }
 }
+
+pub async fn affected(conn: &mut PgConnection, sql: &str, args: &[String]) -> Res<u64> {
+    let mut query = unprepared(sql);
+    for a in args {
+        query = query.bind(a.clone());
+    }
+    Ok(query.execute(conn).await?.rows_affected())
+}

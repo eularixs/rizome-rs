@@ -222,6 +222,15 @@ impl PgConnection {
     }
 }
 
+pub async fn affected(c: &mut PgConnection, sql: &str, args: &[String]) -> Res<u64> {
+    if c.stale {
+        c.client.batch_execute("ROLLBACK").await?;
+        c.stale = false;
+    }
+    let params: Vec<(&(dyn ToSql + Sync), Type)> = args.iter().map(|a| (a as &(dyn ToSql + Sync), Type::TEXT)).collect();
+    Ok(c.client.execute_typed(sql, &params).await?)
+}
+
 /// A transaction was dropped open: roll back before the next query.
 pub(super) fn abandon(c: &mut PgConnection) {
     c.stale = true;

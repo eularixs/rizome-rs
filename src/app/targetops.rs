@@ -43,6 +43,8 @@ pub struct StatusResult {
     pub pending: Vec<Change>, // working tree (target's profile) vs recorded
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changeset: Option<ChangesetStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub expand: Vec<ExpandInfo>,
 }
 
 /// Where a changeset is applied (CS-6).
@@ -110,6 +112,7 @@ impl Project {
             target: db.into(), current: ts, nodes: stored.len(),
             drift: state::drift(&stored, &hashes, &postgres::parents(&live), &self.cfg.drift_ignore()),
             pending: vec![], changeset: None,
+            expand: t.expands().await.map_err(target_down)?.into_iter().map(ExpandInfo::from).collect(),
         };
         for id in &d.loaded.tree.order {
             let Some(h) = d.hashes.get(id) else { continue };

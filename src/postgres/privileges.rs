@@ -87,6 +87,9 @@ pub(super) async fn read_privileges(c: &mut Catalog, conn: &mut PgConnection, co
         WHERE a.attacl IS NOT NULL AND NOT a.attisdropped AND {us} ORDER BY 1, a.attnum", acl_list("a.attacl", "c.relowner"))).await? {
         let (rel, name, acl): (i64, String, String) = (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?);
         let id = c.oids.get(&key("pg_class", rel, 0)).cloned().unwrap_or_default();
+        if c.tables.get(&id).is_some_and(|t| c.hidden.contains(&model::id(Kind::Column, &t.schema, &t.name, &name))) {
+            continue;
+        }
         if let Some(p) = c.privs.get_mut(&id).filter(|_| !acl.is_empty()) {
             p.columns.insert(name, acl);
         }

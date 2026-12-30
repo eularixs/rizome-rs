@@ -18,13 +18,38 @@ pub const HAZARD_EXPAND_SPACE: &str = "EXPAND_SPACE";
 pub const HAZARD_EXPAND_HIDDEN: &str = "EXPAND_DATA_HIDDEN";
 pub const HAZARD_EXPAND_COMPAT: &str = "EXPAND_APP_COMPAT";
 
+pub const CODE_EXPAND_CONVERSION: &str = "EXPAND_CONVERSION";
+pub const CODE_EXPAND_STATE_CHANGED: &str = "EXPAND_STATE_CHANGED";
+pub const CODE_EXPAND_LOCK_TIMEOUT: &str = "EXPAND_LOCK_TIMEOUT";
+pub const CODE_EXPAND_VERIFY: &str = "EXPAND_VERIFY_FAILED";
+
 pub const PHASE_NONE: &str = "none";
+pub const PHASE_EXPANDED: &str = "expanded";
+pub const PHASE_BACKFILLED: &str = "backfilled";
+pub const PHASE_READY: &str = "ready";
 pub const PHASE_SWAPPED: &str = "swapped";
+pub const PHASE_ABORTING: &str = "aborting";
+
+mod run;
+pub use run::*;
 
 const SYNC_TRIGGER: &str = "~rizome_sync";
 const RETIRE_TRIGGER: &str = "~rizome_retire";
 
 const OUTPUT_SETTINGS: [&str; 3] = ["extra_float_digits = 1", "IntervalStyle = 'postgres'", "bytea_output = 'hex'"];
+
+const EXPAND_DDL: &str = "
+CREATE TABLE IF NOT EXISTS rizome_migration.expand (
+  table_id   text PRIMARY KEY,
+  column_id  text NOT NULL,
+  phase      text NOT NULL,
+  spec       jsonb NOT NULL,
+  cursor     jsonb,
+  rows_done  bigint NOT NULL DEFAULT 0,
+  last_error text,
+  started_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);";
 
 #[derive(Clone, Debug, Default)]
 pub struct ExpandColumn {
@@ -104,7 +129,7 @@ pub struct ExpandSpec {
     pub rows: i64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct ColumnGrant {
     #[serde(rename = "Priv")]
@@ -215,7 +240,7 @@ async fn fetch(conn: &mut PgConnection, q: &str, args: &[i64]) -> Res<Vec<PgRow>
     for a in args {
         query = query.bind(*a);
     }
-    query.fetch_all(conn).await.map_err(|e| format!("read catalog: {}", pg_text(&e)).into())
+    query.fetch_all(conn).await.map_err(|e| super::keep_code(format!("read catalog: {}", pg_text(&e)), &e))
 }
 
 async fn strings(conn: &mut PgConnection, q: &str, args: &[i64]) -> Res<Vec<String>> {
@@ -429,7 +454,7 @@ impl ColumnFacts {
 			LEFT JOIN pg_trigger tg ON d.classid = 'pg_trigger'::regclass AND tg.oid = d.objid
 			WHERE d.refclassid = $1::text::regclass AND d.refobjid = $2 AND ($3 = 0 OR d.refobjsubid = $3)
 			ORDER BY 1, 2").bind(&class).bind(oid).bind(sub).fetch_all(&mut *conn).await
-                .map_err(|e| format!("read catalog: {}", pg_text(&e)))?;
+                .map_err(|e| super::keep_code(format!("read catalog: {}", pg_text(&e)), &e))?;
             let mut found = Vec::new();
             for r in rows {
                 found.push(Dep { class: r.try_get(0)?, oid: r.try_get(1)?, deptype: r.try_get(2)?, what: r.try_get(3)?, relkind: r.try_get(4)?,
@@ -915,7 +940,7 @@ impl ExpandSpec {
             .chain(["BEGIN"]).chain(s.swap.iter().map(String::as_str)).chain(["COMMIT"])
             .chain(s.contract.iter().map(String::as_str));
         for q in run {
-            if let Err(e) = db::raw_sql(q).execute(&mut *conn).await {
+            if let Err(e) = db::unprepared(q).execute(&mut *conn).await {
                 let _ = db::raw_sql("ROLLBACK").execute(&mut *conn).await;
                 return Err(format!("{}: {}", super::first_line(q), pg_text(&e)));
             }

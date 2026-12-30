@@ -9,7 +9,7 @@ use crate::db::{self, PgConnection, PgPool, PgRow, Row};
 use crate::gojson::J;
 use crate::graph::{self, Graph};
 use crate::model::{self, Kind};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
@@ -31,6 +31,7 @@ pub struct Catalog {
     pub publications: BTreeMap<String, Publication>,
     pub major: i32,
     pub(crate) oids: HashMap<ObjKey, String>, // catalog object -> node ID
+    pub(crate) hidden: HashSet<String>,
 }
 
 /// A table with its column and constraint nodes.
@@ -225,7 +226,7 @@ pub async fn read_catalog_tx(tx: &mut PgConnection, declared: Declared<'_>, mana
 }
 
 pub(super) async fn rows(conn: &mut PgConnection, q: &str) -> Res<Vec<PgRow>> {
-    db::query(q).fetch_all(&mut *conn).await.map_err(|e| format!("read catalog: {e}").into())
+    db::query(q).fetch_all(&mut *conn).await.map_err(|e| super::keep_code(format!("read catalog: {e}"), &e))
 }
 
 async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&Managed>) -> Res<Catalog> {
@@ -233,6 +234,13 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&
     let mut c = Catalog::default();
     let v: i32 = db::query_scalar("SELECT current_setting('server_version_num')::int").fetch_one(&mut *conn).await?;
     c.major = v / 10000;
+
+    let expands: bool = db::query_scalar(&format!("SELECT to_regclass('{STATE_SCHEMA}.expand') IS NOT NULL")).fetch_one(&mut *conn).await?;
+    if expands {
+        for r in rows(conn, &format!("SELECT jsonb_array_elements_text(spec -> 'hidden') FROM {STATE_SCHEMA}.expand")).await? {
+            c.hidden.insert(r.try_get(0)?);
+        }
+    }
 
     // Schemas (public always exists and is not a node).
     for r in rows(conn, &format!("SELECT n.oid::bigint, n.nspname FROM pg_namespace n
@@ -323,6 +331,9 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&
             }
             col.table = t.id.clone();
             col.id = model::id(Kind::Column, &t.schema, &t.name, &col.name);
+            if c.hidden.contains(&col.id) {
+                continue;
+            }
             c.oids.insert(key("pg_class", rel, col.num), col.id.clone());
             col_by_num.entry(rel).or_default().insert(col.num, (t.id.clone(), t.columns.len()));
             t.columns.push(col);
@@ -344,6 +355,9 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&
         let t = c.tables.get_mut(&tid).unwrap();
         k.table = t.id.clone();
         k.id = model::id(k.kind(), &t.schema, &t.name, &k.name);
+        if c.hidden.contains(&k.id) {
+            continue;
+        }
         let mut node = k.id.clone();
         let col = col_by_num.get(&rel).and_then(|m| m.get(&k.col1)).map(|(_, i)| *i);
         let mut fold = k.typ != "f" && k.cols == 1 && col.is_some();
@@ -385,6 +399,9 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&
             def = def.replacen(" ON ONLY ", " ON ", 1);
         }
         let id = model::id(Kind::Index, &schema, &name, "");
+        if c.hidden.contains(&id) {
+            continue;
+        }
         c.oids.insert(key("pg_class", oid, 0), id.clone());
         c.indexes.insert(id.clone(), Index { id, table, def, valid: r.try_get(5)? });
     }
@@ -430,6 +447,9 @@ async fn read(conn: &mut PgConnection, declared: Declared<'_>, managed: Option<&
         let (oid, table_oid, name): (i64, i64, String) = (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?);
         let Some(t) = rel_oid.get(&table_oid).and_then(|id| c.tables.get(id)).filter(|t| t.parent.is_empty()) else { continue };
         let id = model::id(Kind::Trigger, &t.schema, &t.name, &name);
+        if c.hidden.contains(&id) {
+            continue;
+        }
         let tg = Trigger { id: id.clone(), table: t.id.clone(), def: r.try_get(3)?, enabled: r.try_get(4)?, table_oid };
         c.oids.insert(key("pg_trigger", oid, 0), id.clone());
         c.triggers.insert(id, tg);
