@@ -315,10 +315,20 @@ fn root() -> Cmd {
                 cmd("create <profile> <x.y.z>", "Pin a profile's nodes to their hashes (built and checked on scratch)", Exact(2), vec![]),
             ]),
             cmd("diff <profile>/<a>..<b>", "Nodes added, changed and removed between versions", Exact(1), vec![]),
-            cmd("bundle <profile>/<x.y.z>", "Package a version for offline install (signed)", Exact(1), vec![
-                str_flag("out", "output directory (default: dist/)"),
-                str_flag("key", "ed25519 private key (default: $RIZOME_SIGNING_KEY)"),
-            ]),
+            Cmd {
+                subs: vec![
+                    cmd("push <bundle directory> <host>/<repository>:<tag>", "Publish a bundle to an OCI registry", Exact(2), vec![]),
+                    cmd("pull <host>/<repository>:<tag>|@<digest>", "Fetch a bundle from an OCI registry and verify it", Exact(1), vec![
+                        str_flag("out", "output directory (default: dist/)"),
+                        flag("pubkey", FlagKind::Str, &std::env::var("RIZOME_SIGNING_PUBKEY").unwrap_or_default(), "public key that signed the bundle"),
+                        bool_flag("insecure-skip-signature", "do not verify the bundle signature"),
+                    ]),
+                ],
+                ..cmd("bundle <profile>/<x.y.z>", "Package a version for offline install (signed)", Exact(1), vec![
+                    str_flag("out", "output directory (default: dist/)"),
+                    str_flag("key", "ed25519 private key (default: $RIZOME_SIGNING_KEY)"),
+                ])
+            },
             cmd("keygen [<name>]", "Create an ed25519 key pair for signing bundles", Max(1), vec![]),
             cmd("init [<dir>]", "Create rizome.hcl, folders, .gitignore, CI, hook and agent skill", Max(1), vec![
                 str_flag("name", "project name (default: the directory name)"),
@@ -780,6 +790,8 @@ async fn dispatch(p: Parsed) -> i32 {
         "version create" => version_create(&g, &p).await,
         "diff" => diff(&g, &p).await,
         "bundle" => bundle(&g, &p).await,
+        "bundle push" => bundle_push(&g, &p).await,
+        "bundle pull" => bundle_pull(&g, &p).await,
         "keygen" => keygen(&g, &p),
         "init" => init(&g, &p),
         "hooks install" => hooks_install(&g, &p),
@@ -1244,6 +1256,37 @@ async fn bundle(g: &G, a: &Parsed) -> i32 {
     o.done(Some(&res), &vec![], false, |w| {
         let _ = writeln!(w, "wrote {dir}");
     }, &format!("rizome plan --bundle {dir} --pubkey <key>.pub --db <customer>"))
+}
+
+async fn bundle_push(g: &G, a: &Parsed) -> i32 {
+    let o = g.out("bundle push");
+    let (dir, reference) = (a.arg(0), a.arg(1));
+    let push = tokio::task::spawn_blocking(move || app::push_bundle(&dir, &reference));
+    let r = try_app!(o, push.await.expect("push does not panic"));
+    o.done(Some(&r), &vec![], false, |w| {
+        let _ = writeln!(w, "pushed {}\n{}", r.version, r.reference);
+    }, &format!("rizome bundle pull {} --pubkey <key>.pub", r.reference))
+}
+
+async fn bundle_pull(g: &G, a: &Parsed) -> i32 {
+    let o = g.out("bundle pull");
+    let mut pub_key = a.str("pubkey");
+    let insecure = a.bool("insecure-skip-signature");
+    if pub_key.is_empty() && !insecure {
+        return o.fail(&app::fail(app::CODE_NO_KEY, "a bundle needs --pubkey to verify its signature", "pass --pubkey <vendor>.pub"));
+    }
+    if insecure {
+        pub_key.clear();
+    }
+    let (reference, mut out) = (a.arg(0), std::path::PathBuf::from(a.str("out")));
+    if out.as_os_str().is_empty() {
+        out = std::path::Path::new(&g.project).join("dist");
+    }
+    let pull = tokio::task::spawn_blocking(move || app::pull_bundle(&reference, &out, &pub_key));
+    let r = try_app!(o, pull.await.expect("pull does not panic"));
+    o.done(Some(&r), &vec![], false, |w| {
+        let _ = writeln!(w, "wrote {}\n{}", r.bundle, r.digest);
+    }, &format!("rizome plan --bundle {} --pubkey <key>.pub --db <customer>", r.bundle))
 }
 
 fn keygen(g: &G, a: &Parsed) -> i32 {

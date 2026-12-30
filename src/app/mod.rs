@@ -22,11 +22,13 @@ mod worktrees;
 mod dev;
 mod product;
 mod expand;
+mod oci;
 
 pub use expand::ExpandInfo;
 pub use expand::EXPAND_SUGGEST_SIZE;
 use expand::*;
 pub(crate) use product::*;
+pub(crate) use oci::{pull_bundle, push_bundle};
 pub use dev::*;
 pub use worktrees::*;
 pub use feature::*;

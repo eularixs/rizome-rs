@@ -348,7 +348,7 @@ pub(super) fn write_mode(path: impl AsRef<Path>, data: &[u8], mode: u32) -> std:
     o.open(path)?.write_all(data)
 }
 
-fn load_private_key(file: &str) -> Result<SigningKey, Errors> {
+pub(super) fn load_private_key(file: &str) -> Result<SigningKey, Errors> {
     let file = if file.is_empty() { std::env::var("RIZOME_SIGNING_KEY").unwrap_or_default() } else { file.to_string() };
     if file.is_empty() {
         return Err(fail(CODE_NO_KEY, "no signing key", "rizome keygen, then pass --key rizome-signing.key (or set RIZOME_SIGNING_KEY)"));
